@@ -7,23 +7,35 @@ import type { PdfCompressor } from '../core/pipeline';
  * **Absence is not an error.** If `pdfs` is not installed the export completes uncompressed
  * and the report says so — the plugin does not make an optional third-party binary into a
  * hard dependency of exporting a note.
+ *
+ * The binary's location is a setting (`pdfsPath`), read on every call so a change in the
+ * settings tab takes effect on the next export. Only a *successful* detection is remembered,
+ * and only for the path it was made with: remembering a failure meant that installing PDF
+ * Squeezer — or fixing the path — did nothing until Obsidian was restarted.
  */
 
-const PDFS_BINARY = 'pdfs';
 /** Generous: compressing a several-hundred-page PDF is not instant. */
 const COMPRESS_TIMEOUT_MS = 180000;
+const DETECT_TIMEOUT_MS = 10000;
 
 export class PdfSqueezerCompressor implements PdfCompressor {
-	private installed: boolean | null = null;
+	/** The path last confirmed to run. Never a negative result. */
+	private confirmedPath: string | null = null;
+
+	constructor(private readonly binaryPath: () => string) {}
 
 	async isInstalled(): Promise<boolean> {
-		this.installed ??= await run(PDFS_BINARY, ['--help'], 10000);
-		return this.installed;
+		const path = this.binaryPath();
+		if (path === '') return false;
+		if (this.confirmedPath === path) return true;
+		const ok = await run(path, ['--help'], DETECT_TIMEOUT_MS);
+		if (ok) this.confirmedPath = path;
+		return ok;
 	}
 
 	compress(filePath: string, profilePath: string | undefined): Promise<boolean> {
 		const args = profilePath === undefined || profilePath === '' ? [filePath] : [filePath, '--profile', profilePath];
-		return run(PDFS_BINARY, args, COMPRESS_TIMEOUT_MS);
+		return run(this.binaryPath(), args, COMPRESS_TIMEOUT_MS);
 	}
 }
 

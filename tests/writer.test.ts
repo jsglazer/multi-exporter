@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ExportReport } from '../src/core/report';
-import { baseNameOf, dirNameOf, InMemoryFileWriter, writeExportItems } from '../src/core/writer';
+import { alreadyExistsError, baseNameOf, dirNameOf, InMemoryFileWriter, isAlreadyExists, writeExportItems } from '../src/core/writer';
 import type { ExportItem } from '../src/core/writer';
 
 /**
@@ -117,5 +117,60 @@ describe('InMemoryFileWriter', () => {
 		expect(await writer.exists('/out')).toBe(true);
 		expect(await writer.exists('/out/nested')).toBe(true);
 		expect(await writer.exists('/elsewhere')).toBe(false);
+	});
+});
+
+/**
+ * Update008 regression tests: writes are exclusive creates.
+ *
+ * Audit finding (Low): `exists()` then `writeFile()` left a window in which another export (or
+ * another app) could take the name, and the write then silently overwrote it.
+ */
+describe('exclusive writes', () => {
+	/** A writer whose `exists` cannot see a file another process created after the check. */
+	class RacingWriter extends InMemoryFileWriter {
+		override exists(): Promise<boolean> {
+			return Promise.resolve(false);
+		}
+	}
+
+	it('InMemoryFileWriter refuses to overwrite, with EEXIST', async () => {
+		const writer = new InMemoryFileWriter();
+		await writer.writeFile('/out/A.pdf', bytes('first'));
+		const error = await writer.writeFile('/out/A.pdf', bytes('second')).catch((caught: unknown) => caught);
+		expect(isAlreadyExists(error)).toBe(true);
+		expect(writer.files.get('/out/A.pdf')).toEqual(bytes('first'));
+	});
+
+	it('moves to the next free name when the exclusive create loses the race', async () => {
+		const writer = new RacingWriter();
+		await writer.writeFile('/out/A.pdf', bytes('theirs'));
+		await writer.writeFile('/out/A 2.pdf', bytes('theirs too'));
+		const report = new ExportReport();
+
+		const outcome = await writeExportItems([item('/out/A.pdf', 'A.md', 'ours')], writer, report);
+
+		expect(outcome.written).toEqual(['/out/A 3.pdf']);
+		expect(writer.files.get('/out/A.pdf')).toEqual(bytes('theirs'));
+		expect(writer.files.get('/out/A 2.pdf')).toEqual(bytes('theirs too'));
+		expect(writer.files.get('/out/A 3.pdf')).toEqual(bytes('ours'));
+		expect(report.has('destination-exists')).toBe(true);
+	});
+
+	it('does not swallow a write error that is not EEXIST', async () => {
+		class BrokenWriter extends InMemoryFileWriter {
+			override writeFile(): Promise<void> {
+				return Promise.reject(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
+			}
+		}
+		await expect(writeExportItems([item('/out/A.pdf')], new BrokenWriter(), new ExportReport())).rejects.toThrow(
+			'disk full',
+		);
+	});
+
+	it('recognises the error shape node gives for { flag: "wx" }', () => {
+		expect(isAlreadyExists(alreadyExistsError('/x'))).toBe(true);
+		expect(isAlreadyExists(new Error('EEXIST'))).toBe(false);
+		expect(isAlreadyExists(null)).toBe(false);
 	});
 });

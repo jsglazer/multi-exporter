@@ -56,12 +56,33 @@ export function isAlreadyInline(src: string): boolean {
 	return src.startsWith('data:') || src.startsWith('blob:');
 }
 
+/** How many images one note fetches at once. Small: enough to overlap latency, not a burst. */
+export const IMAGE_FETCH_CONCURRENCY = 4;
+
+/**
+ * The largest image the export will inline, in bytes.
+ *
+ * Every inlined image is carried as base64 text — a third larger than the file — through the
+ * serialised note, across the process boundary into the guest and into the PDF. A single
+ * multi-hundred-megabyte "image" (a mislabelled video, a misbehaving server) would exhaust
+ * the renderer long before it printed. Above this, the image is a placeholder like any
+ * other failed fetch.
+ */
+export const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+
+/** Whether an image is over the cap, by its declared length (when known) or its actual one. */
+export function exceedsImageCap(byteLength: number | null, limit = MAX_IMAGE_BYTES): boolean {
+	return byteLength !== null && Number.isFinite(byteLength) && byteLength > limit;
+}
+
 /**
  * Decide the substitution for every `<img>` under `root`.
  *
- * Serial by construction: a bulk export already runs one note at a time, and hammering a
- * clipped article's origin with 60 parallel requests is a good way to be rate-limited into
- * a page of placeholders.
+ * Fetches run **a few at a time** (`IMAGE_FETCH_CONCURRENCY`), not one at a time: a clipped
+ * article with forty images used to spend forty round trips' latency back to back. Still
+ * bounded, because hammering one origin with sixty parallel requests is a good way to be
+ * rate-limited into a page of placeholders. Each distinct `src` is fetched once, and the
+ * substitutions and report lines come out in document order whatever order the fetches finish.
  *
  * A failure — remote or local — is **non-fatal**. The image becomes a transparent
  * placeholder that keeps its layout box, the failure is recorded in the report, and the
@@ -71,29 +92,31 @@ export async function inlineImages(
 	root: RootLike,
 	source: ImageSource,
 	report: ExportReport,
-	options: { timeoutMs: number },
+	options: { timeoutMs: number; concurrency?: number },
 ): Promise<InlineImagesResult> {
 	const substitutions: ImageSubstitution[] = [];
 	let inlined = 0;
 	let failed = 0;
 	let skipped = 0;
 
-	const cache = new Map<string, FetchedImage | null>();
+	const images: { element: ElementLike; src: string | null }[] = toArray(root.querySelectorAll('img')).map(
+		(element) => {
+			const src = element.getAttribute('src');
+			return { element, src: src === null || src === '' || isAlreadyInline(src) ? null : src };
+		},
+	);
 
-	for (const element of toArray(root.querySelectorAll('img'))) {
-		const src = element.getAttribute('src');
-		if (src === null || src === '' || isAlreadyInline(src)) {
+	const unique = [...new Set(images.flatMap((image) => (image.src === null ? [] : [image.src])))];
+	const fetched = await fetchBounded(unique, source, options.timeoutMs, options.concurrency ?? IMAGE_FETCH_CONCURRENCY);
+
+	for (const { element, src } of images) {
+		if (src === null) {
 			skipped++;
 			continue;
 		}
 
-		let fetched = cache.get(src);
-		if (fetched === undefined) {
-			fetched = await source.fetch(src, options.timeoutMs);
-			cache.set(src, fetched);
-		}
-
-		if (fetched === null) {
+		const image = fetched.get(src) ?? null;
+		if (image === null) {
 			failed++;
 			substitutions.push({ element, originalSrc: src, dataUri: PLACEHOLDER_IMAGE, failed: true });
 			report.warn('image-inline-failed', 'Image could not be fetched; a placeholder was substituted.', src);
@@ -104,12 +127,39 @@ export async function inlineImages(
 		substitutions.push({
 			element,
 			originalSrc: src,
-			dataUri: toDataUri(fetched.mimeType, fetched.bytes),
+			dataUri: toDataUri(image.mimeType, image.bytes),
 			failed: false,
 		});
 	}
 
 	return { substitutions, inlined, failed, skipped };
+}
+
+/** Fetch every `src` with at most `limit` in flight. A fetch that throws counts as a failure. */
+async function fetchBounded(
+	srcs: readonly string[],
+	source: ImageSource,
+	timeoutMs: number,
+	limit: number,
+): Promise<Map<string, FetchedImage | null>> {
+	const results = new Map<string, FetchedImage | null>();
+	let next = 0;
+	const worker = async (): Promise<void> => {
+		while (next < srcs.length) {
+			const src = srcs[next++];
+			if (src === undefined) continue;
+			let image: FetchedImage | null;
+			try {
+				image = await source.fetch(src, timeoutMs);
+			} catch {
+				image = null;
+			}
+			results.set(src, image !== null && exceedsImageCap(image.bytes.byteLength) ? null : image);
+		}
+	};
+	const workers = Math.max(1, Math.min(Math.floor(limit) || 1, srcs.length));
+	await Promise.all(Array.from({ length: workers }, () => worker()));
+	return results;
 }
 
 /** Guess a MIME type from a URL or path. Used only when the fetch reports none. */

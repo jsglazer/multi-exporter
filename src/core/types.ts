@@ -187,6 +187,12 @@ export interface PluginSettings {
 	imageFetchTimeoutMs: number;
 	/** Open a finished export's PDF with the system default app, when it wrote exactly one file. */
 	openPdfAfterExport: boolean;
+	/**
+	 * The PDF Squeezer CLI. A full path by default: Obsidian launched from the Dock inherits
+	 * launchd's minimal `PATH`, which does not include `/usr/local/bin`, so a bare `pdfs` was
+	 * never found there even when it was installed.
+	 */
+	pdfsPath: string;
 }
 
 export type BulkExportMode = 'separate' | 'merged';

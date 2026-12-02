@@ -27,7 +27,7 @@ import { describe, expect, it } from 'vitest';
  * its own file so that what it measures can be asserted directly, and a script that moved out
  * of the backend must not quietly move out of this check with it.
  */
-const SOURCE = ['pagedjs-backend.ts', 'fit-scale.ts']
+const SOURCE = ['guest-scripts.ts', 'pagedjs-backend.ts', 'fit-scale.ts']
 	.map((file) => readFileSync(join(__dirname, '..', 'src', 'shell', file), 'utf8'))
 	.join('\n');
 

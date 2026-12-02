@@ -15,7 +15,23 @@ import { ExportReport } from './report';
 export interface FileWriter {
 	ensureDir(dirPath: string): Promise<void>;
 	exists(filePath: string): Promise<boolean>;
+	/**
+	 * Create `filePath` exclusively. If something already exists there it must **not** be
+	 * overwritten: reject with an error whose `code` is `'EEXIST'` (what node's `{ flag: 'wx' }`
+	 * does). `exists` is only a hint — another process, or a second export started from a
+	 * double click, can take the name between the check and the write.
+	 */
 	writeFile(filePath: string, data: Uint8Array): Promise<void>;
+}
+
+/** Whether `error` is the "that file already exists" rejection an exclusive create gives. */
+export function isAlreadyExists(error: unknown): boolean {
+	return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'EEXIST';
+}
+
+/** The `EEXIST` rejection, for writers that are not node's `fs`. */
+export function alreadyExistsError(filePath: string): Error {
+	return Object.assign(new Error(`EEXIST: file already exists, open '${filePath}'`), { code: 'EEXIST' });
 }
 
 /** Directory portion of an OS path, preserving a leading slash. `''` if there is none. */
@@ -52,6 +68,8 @@ export class InMemoryFileWriter implements FileWriter {
 	}
 
 	writeFile(filePath: string, data: Uint8Array): Promise<void> {
+		// Exclusive, like the node writer's `{ flag: 'wx' }`.
+		if (this.files.has(filePath)) return Promise.reject(alreadyExistsError(filePath));
 		this.files.set(filePath, data);
 		return Promise.resolve();
 	}
@@ -99,8 +117,19 @@ export async function writeExportItems(
 		const dir = dirNameOf(item.destination);
 		if (dir !== '' && dir !== '/') await writer.ensureDir(dir);
 
-		const destination = await uniqueDestination(item.destination, writer, claimed);
-		claimed.add(destination);
+		// `exists` picks the candidate, but only the exclusive create decides it: a name taken
+		// between the two (another export, another app) is skipped, never overwritten.
+		let destination = await uniqueDestination(item.destination, writer, claimed);
+		for (;;) {
+			claimed.add(destination);
+			try {
+				await writer.writeFile(destination, item.bytes);
+				break;
+			} catch (error) {
+				if (!isAlreadyExists(error)) throw error;
+				destination = await uniqueDestination(item.destination, writer, claimed);
+			}
+		}
 		if (destination !== item.destination) {
 			renamed.push([item.destination, destination]);
 			report.warn(
@@ -110,7 +139,6 @@ export async function writeExportItems(
 			);
 		}
 
-		await writer.writeFile(destination, item.bytes);
 		written.push(destination);
 	}
 

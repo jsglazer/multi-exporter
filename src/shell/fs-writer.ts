@@ -23,7 +23,8 @@ export class NodeFileWriter implements FileWriter {
 		}
 	}
 
+	/** Exclusive create: rejects with `EEXIST` rather than overwrite an existing file. */
 	async writeFile(filePath: string, data: Uint8Array): Promise<void> {
-		await writeFile(filePath, data);
+		await writeFile(filePath, data, { flag: 'wx' });
 	}
 }

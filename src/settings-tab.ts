@@ -3,9 +3,16 @@ import type { App } from 'obsidian';
 import { clampPagesTall, clampPagesWide } from './core/fit-pages';
 import { PAGE_SIZES } from './core/page-css';
 import { clearFolderProfile, mappingsUnder, pruneFolderProfiles } from './core/profile-resolver';
-import { createDefaultProfiles, duplicateProfile, makeProfileId, structuredCloneProfile } from './core/profiles';
+import {
+	createDefaultProfiles,
+	DEFAULT_PDFS_PATH,
+	duplicateProfile,
+	makeProfileId,
+	structuredCloneProfile,
+} from './core/profiles';
 import type { AnnotationMode, PageNumbering, PageSize, Profile } from './core/types';
 import { confirm } from './shell/confirm-modal';
+import { bindStylesheetInput } from './shell/stylesheet-input';
 import type MultiExporterPlugin from './main';
 
 /** Canonical repository. Also `manifest.json`'s `authorUrl` owner. */
@@ -517,8 +524,8 @@ export class MultiExporterSettingTab extends PluginSettingTab {
 
 		const textarea = editor.createEl('textarea', { cls: 'mx-stylesheet-input' });
 		textarea.value = profile.stylesheet;
-		textarea.addEventListener('change', () => {
-			profile.stylesheet = textarea.value;
+		bindStylesheetInput(textarea, (value) => {
+			profile.stylesheet = value;
 			void this.save();
 		});
 
@@ -581,6 +588,22 @@ export class MultiExporterSettingTab extends PluginSettingTab {
 					this.settings.openPdfAfterExport = value;
 					await this.save();
 				}),
+			);
+
+		new Setting(containerEl)
+			.setName('PDF Squeezer command')
+			.setDesc(
+				'Full path to the pdfs command, used by profiles with "Run PDF Squeezer" on. Obsidian started from ' +
+					'the Dock does not search /usr/local/bin, so a bare "pdfs" is usually not found.',
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder(DEFAULT_PDFS_PATH)
+					.setValue(this.settings.pdfsPath)
+					.onChange(async (value) => {
+						this.settings.pdfsPath = value.trim() === '' ? DEFAULT_PDFS_PATH : value.trim();
+						await this.save();
+					}),
 			);
 
 		new Setting(containerEl).setName('Images').setHeading();

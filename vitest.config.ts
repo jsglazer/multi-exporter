@@ -1,8 +1,9 @@
 import { defineConfig } from 'vitest/config';
 
-// Headless core tests. Everything under tests/ imports only from src/core/ (plus the
-// vendored paged.js file, which is read as text), so there is no Obsidian runtime, no DOM
-// implementation and nothing to stub — the tests are the machine-checkable gate.
+// Headless tests. Most import only from src/core/ (plus the vendored paged.js file, read as
+// text), with no Obsidian runtime and no DOM. The `shell-*` tests load src/shell/ modules
+// with `obsidian` replaced by tests/fakes/obsidian-mock.ts through `vi.mock`, since the real
+// package ships type declarations only. The tests are the machine-checkable gate.
 export default defineConfig({
 	test: {
 		include: ['tests/**/*.test.ts'],

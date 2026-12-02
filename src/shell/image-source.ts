@@ -1,6 +1,6 @@
 import { FileSystemAdapter, requestUrl } from 'obsidian';
 import type { App, TFile } from 'obsidian';
-import { guessImageMimeType } from '../core/image-inline';
+import { exceedsImageCap, guessImageMimeType } from '../core/image-inline';
 import type { FetchedImage, ImageSource } from '../core/image-inline';
 
 /**
@@ -33,13 +33,19 @@ export class ObsidianImageSource implements ImageSource {
 		const request = requestUrl({ url, method: 'GET', throw: false });
 		const response = await withTimeout(request, timeoutMs);
 		if (response === null || response.status < 200 || response.status >= 300) return null;
+		// Refuse an oversized response by what it declares, then by what actually arrived —
+		// `Content-Length` is optional and can lie. See `MAX_IMAGE_BYTES`.
+		const declared = Number(response.headers['content-length'] ?? response.headers['Content-Length'] ?? NaN);
+		if (exceedsImageCap(Number.isNaN(declared) ? null : declared)) return null;
+		const body = response.arrayBuffer;
+		if (exceedsImageCap(body.byteLength)) return null;
 
 		const contentType = response.headers['content-type'] ?? response.headers['Content-Type'];
 		const mimeType =
 			typeof contentType === 'string' && contentType.startsWith('image/')
 				? (contentType.split(';')[0] ?? guessImageMimeType(url))
 				: guessImageMimeType(url);
-		return { mimeType, bytes: new Uint8Array(response.arrayBuffer) };
+		return { mimeType, bytes: new Uint8Array(body) };
 	}
 
 	/**
@@ -49,7 +55,7 @@ export class ObsidianImageSource implements ImageSource {
 	 */
 	private async fetchLocal(src: string): Promise<FetchedImage | null> {
 		const file = this.resolveFile(src);
-		if (file === null) return null;
+		if (file === null || exceedsImageCap(file.stat.size)) return null;
 
 		const bytes = new Uint8Array(await this.app.vault.readBinary(file));
 		return { mimeType: guessImageMimeType(file.path), bytes };

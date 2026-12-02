@@ -409,8 +409,10 @@ export interface WebviewTagLike {
 	/** False once the guest page has finished loading; absent on a detached element. */
 	isLoading?(): boolean;
 	setAttribute(name: string, value: string): void;
-	addEventListener(type: 'dom-ready', listener: () => void): void;
-	removeEventListener(type: 'dom-ready', listener: () => void): void;
+	addEventListener(type: 'dom-ready' | 'will-navigate', listener: () => void): void;
+	removeEventListener(type: 'dom-ready' | 'will-navigate', listener: () => void): void;
+	/** Stop the guest's current navigation. */
+	stop?(): void;
 	/** Obsidian's `HTMLElement` extensions, used for off-screen toggling and teardown. */
 	toggleClass(classes: string, value: boolean): void;
 	detach(): void;
@@ -572,6 +574,16 @@ export interface PreviewWebview {
 }
 
 /**
+ * The guest's session partition. In-memory (no `persist:` prefix): the guest only ever loads
+ * `about:blank` and inline content, so it has nothing worth keeping on disk, and a persistent
+ * partition left cookies, cache and storage from any page a stray navigation reached.
+ */
+export const PREVIEW_PARTITION = 'multi-exporter-preview';
+
+/** `webpreferences` for the preview guest. Exported so a test can pin that it stays sandboxed. */
+export const PREVIEW_WEB_PREFERENCES = 'contextIsolation=no,sandbox=yes,javascript=yes';
+
+/**
  * Create the one preview webview.
  *
  * A `<webview>` owns its own WebContents, so `printToPDF` prints *that* document. An
@@ -595,9 +607,19 @@ export function createPreviewWebview(parent: HTMLElement, partition: string): Pr
 	element.setAttribute('class', PREVIEW_CONTAINER_CLASS);
 	element.setAttribute('partition', partition);
 	element.setAttribute('nodeintegration', 'off');
-	element.setAttribute('webpreferences', 'contextIsolation=no,sandbox=no,javascript=yes');
+	// Sandboxed: paged.js is plain page script injected with `executeJavaScript`, and nothing in
+	// the guest needs Node or a preload, so there is no reason to give its renderer more than a
+	// web page gets.
+	element.setAttribute('webpreferences', PREVIEW_WEB_PREFERENCES);
 	element.setAttribute('disableblinkfeatures', 'Auxclick');
 	element.setAttribute('src', 'about:blank');
+	// The guest's own click guard (`NAVIGATION_GUARD`) is the first line; this is the backstop
+	// for anything that navigates without a click — a meta refresh, a script, a form. The
+	// event is not cancellable from the embedder, but stopping the load is.
+	element.addEventListener('will-navigate', () => {
+		console.warn('[multi-exporter] blocked the preview from navigating away from its own document.');
+		element.stop?.();
+	});
 	parent.appendChild(element as unknown as HTMLElement);
 
 	let destroyed = false;

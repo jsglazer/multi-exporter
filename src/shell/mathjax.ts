@@ -21,9 +21,12 @@ import { toDataUri } from '../core/base64';
  *    the same reason images are already inlined. So each font is fetched here, where the
  *    scheme does resolve, and rewritten into a `data:` URI.
  *
- * Everything is cached for the life of the plugin: the stylesheet does not change while
- * Obsidian is running, and a folder export would otherwise re-fetch a megabyte of fonts once
- * per note.
+ * Only the **fonts** are cached for the life of the plugin — a folder export would otherwise
+ * re-fetch a megabyte of fonts once per note, and a font URL's bytes never change. The
+ * stylesheet itself is re-read from the CSSOM on every call: MathJax adds rules as it meets
+ * new glyphs, so a stylesheet captured on the first export would print later formulas with
+ * glyphs missing, and an empty result from a moment before MathJax had loaded would have
+ * blanked every formula until restart.
  */
 
 /** MathJax's own id for the stylesheet it generates. Its `STYLESHEETID`, not a guess. */
@@ -31,9 +34,6 @@ export const MATHJAX_STYLE_ID = 'MJX-CHTML-styles';
 
 /** Element MathJax CHTML wraps every formula in. Cheap way to ask "is there maths here?". */
 const MATH_MARKER = '<mjx-container';
-
-/** Resolved CSS, built once. `null` until the first document that actually needs it. */
-let cachedCss: string | null = null;
 
 /** Font URL -> data URI, so a bulk export fetches each face once. */
 const fontCache = new Map<string, string>();
@@ -51,18 +51,16 @@ export function containsMath(html: string): boolean {
  * a document with unreadable fonts still exports, with the glyphs falling back to whatever
  * the guest can draw, which is enormously better than a blank formula.
  */
-export async function mathJaxCss(html: string): Promise<string> {
+export async function mathJaxCss(html: string, readSheet: () => string = readStyleSheet): Promise<string> {
 	if (!containsMath(html)) return '';
-	if (cachedCss !== null) return cachedCss;
 
 	try {
-		const source = readStyleSheet();
-		cachedCss = source === '' ? '' : await inlineFonts(source);
+		const source = readSheet();
+		return source === '' ? '' : await inlineFonts(source);
 	} catch (error) {
 		console.warn('[multi-exporter] MathJax styles could not be collected; formulas may print blank.', error);
-		cachedCss = '';
+		return '';
 	}
-	return cachedCss;
 }
 
 /**

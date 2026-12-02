@@ -34,25 +34,36 @@ export class ObsidianDocumentRenderer implements DocumentRenderer {
 		const component = new Component();
 		component.load();
 
-		const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+		// A render that throws — a plugin's post-processor, an Excalidraw board that will not
+		// draw, a stability wait that never settles — happens before the pipeline has a note to
+		// `release`. Without this, the component (and every child Dataview registered on it)
+		// stayed loaded and the half-rendered container stayed in the render host for the rest
+		// of the session, re-rendering reactively in the background.
 		let outline: OutlinerExport | null = null;
-		if (isExcalidrawNote(file.path, frontmatter)) {
-			// An .excalidraw.md file's own markdown is just the plugin's save-format scaffold;
-			// the canvas it actually draws is rendered by Excalidraw's own API instead. See
-			// `core/excalidraw.ts` for why this note type needs its own path.
-			await renderExcalidrawBoard(this.app, file, container, component, new Set([sourcePath]));
-		} else {
-			const markdown = await this.app.vault.cachedRead(file);
-			// A note outlined with `virtual-outliner` renders the outliner's version of its
-			// text, and is numbered and styled once the render has settled.
-			outline = prepareOutlinerExport(this.app, sourcePath, markdown);
-			await MarkdownRenderer.render(this.app, outline?.markdown ?? markdown, container, sourcePath, component);
+		const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+		try {
+			if (isExcalidrawNote(file.path, frontmatter)) {
+				// An .excalidraw.md file's own markdown is just the plugin's save-format scaffold;
+				// the canvas it actually draws is rendered by Excalidraw's own API instead. See
+				// `core/excalidraw.ts` for why this note type needs its own path.
+				await renderExcalidrawBoard(this.app, file, container, component, new Set([sourcePath]));
+			} else {
+				const markdown = await this.app.vault.cachedRead(file);
+				// A note outlined with `virtual-outliner` renders the outliner's version of its
+				// text, and is numbered and styled once the render has settled.
+				outline = prepareOutlinerExport(this.app, sourcePath, markdown);
+				await MarkdownRenderer.render(this.app, outline?.markdown ?? markdown, container, sourcePath, component);
+			}
+			// Dataview and Datacore render asynchronously and reactively, so the DOM is not
+			// finished when `render` resolves. Poll for stability rather than sleeping a fixed
+			// two seconds: a plain note settles in one poll, and a slow one is still correct.
+			await waitForDomStability(container);
+			if (outline !== null) decorateOutline(outline, container, sourcePath);
+		} catch (error) {
+			component.unload();
+			container.detach();
+			throw error;
 		}
-		// Dataview and Datacore render asynchronously and reactively, so the DOM is not
-		// finished when `render` resolves. Poll for stability rather than sleeping a fixed
-		// two seconds: a plain note settles in one poll, and a slow one is still correct.
-		await waitForDomStability(container);
-		if (outline !== null) decorateOutline(outline, container, sourcePath);
 
 		const cssClasses = normalizeCssClasses(frontmatter?.['cssclasses'] ?? frontmatter?.['cssclass']);
 		const note: RenderedNote = {

@@ -156,6 +156,8 @@ class RecordingOutlineInjector implements OutlineInjector {
 
 class FakeCompressor implements PdfCompressor {
 	readonly compressed: string[] = [];
+	/** `[file, squeezer profile]` for every compress call, so per-note profiles can be checked. */
+	readonly calls: [string, string | undefined][] = [];
 
 	constructor(
 		private readonly installed: boolean,
@@ -166,8 +168,9 @@ class FakeCompressor implements PdfCompressor {
 		return Promise.resolve(this.installed);
 	}
 
-	compress(filePath: string): Promise<boolean> {
+	compress(filePath: string, profilePath: string | undefined): Promise<boolean> {
 		this.compressed.push(filePath);
+		this.calls.push([filePath, profilePath]);
 		return Promise.resolve(this.succeeds);
 	}
 }
@@ -673,5 +676,120 @@ describe('cancellation and empty plans', () => {
 		expect(seen.length).toBeGreaterThan(0);
 		expect([...seen].sort((a, b) => a - b)).toEqual(seen);
 		expect(seen[seen.length - 1]).toBe(1);
+	});
+});
+
+/**
+ * Update008 regression tests: separate mode writes each PDF as it is produced.
+ *
+ * Audit finding (Medium): every PDF used to be held in memory until the last note finished,
+ * so one throwing note — or a cancel — threw away every file that had already succeeded.
+ */
+describe('separate export survives a failing note and a cancel', () => {
+	const separate = (paths: string[], overrides: Partial<Parameters<typeof planSeparateExport>[0]> = {}) =>
+		planSeparateExport({
+			paths,
+			sourceRoot: '',
+			outputDir: '/out',
+			profiles,
+			folderProfiles: {},
+			defaultProfileId: 'article',
+			overrideProfile: article,
+			...overrides,
+		});
+
+	it('records a note that fails to render and still writes the others', async () => {
+		// 'B.md' has no fixture, so the fake renderer throws for it.
+		const h = harness({ 'A.md': () => chapter('A'), 'C.md': () => chapter('C') });
+		const outcome = await runExport(separate(['A.md', 'B.md', 'C.md']), article, h.deps, h.report);
+
+		expect(outcome.cancelled).toBe(false);
+		expect(outcome.written).toEqual(['/out/A.pdf', '/out/C.pdf']);
+		expect(h.writer.paths).toEqual(['/out/A.pdf', '/out/C.pdf']);
+		const failure = outcome.report.errors.find((entry) => entry.code === 'note-export-failed');
+		expect(failure?.subject).toBe('B.md');
+		expect(failure?.message).toContain('No fixture for B.md');
+	});
+
+	it('records a note the backend fails on and carries on', async () => {
+		class FailingBackend extends FakeBackend {
+			override export(request: Parameters<FakeBackend['export']>[0]): ReturnType<FakeBackend['export']> {
+				if (request.documents[0]?.sourcePath === 'A.md') return Promise.reject(new Error('guest died'));
+				return super.export(request);
+			}
+		}
+		const h = harness({ 'A.md': () => chapter('A'), 'B.md': () => chapter('B') }, { backend: new FailingBackend() });
+		const outcome = await runExport(separate(['A.md', 'B.md']), article, h.deps, h.report);
+
+		expect(outcome.written).toEqual(['/out/B.pdf']);
+		expect(outcome.report.errors.map((entry) => [entry.code, entry.subject])).toEqual([['note-export-failed', 'A.md']]);
+		// A failed note still releases what it rendered.
+		expect(h.renderer.released).toEqual(['A.md', 'B.md']);
+	});
+
+	it('writes each file before the next note is rendered', async () => {
+		const seenOnDisk: number[] = [];
+		const h = harness({ 'A.md': () => chapter('A'), 'B.md': () => chapter('B') });
+		const render = h.renderer.render.bind(h.renderer);
+		h.renderer.render = (path: string) => {
+			seenOnDisk.push(h.writer.files.size);
+			return render(path);
+		};
+		await runExport(separate(['A.md', 'B.md']), article, h.deps, h.report);
+		expect(seenOnDisk).toEqual([0, 1]);
+	});
+
+	it('keeps the files already written when cancelled part-way', async () => {
+		const h = harness({ 'A.md': () => chapter('A'), 'B.md': () => chapter('B'), 'C.md': () => chapter('C') });
+		h.deps.isCancelled = () => h.writer.files.size >= 1;
+		const outcome = await runExport(separate(['A.md', 'B.md', 'C.md']), article, h.deps, h.report);
+
+		expect(outcome.cancelled).toBe(true);
+		expect(outcome.written).toEqual(['/out/A.pdf']);
+		expect(h.writer.paths).toEqual(['/out/A.pdf']);
+		expect(outcome.report.all.find((entry) => entry.code === 'cancelled')?.message).toContain('1 file already written was kept');
+	});
+
+	it('still compresses the kept files when cancelled', async () => {
+		const squeezed: Profile = { ...article, flags: { ...article.flags, runSqueezer: true } };
+		const h = harness({ 'A.md': () => chapter('A'), 'B.md': () => chapter('B') }, {}, new FakeCompressor(true));
+		h.deps.isCancelled = () => h.writer.files.size >= 1;
+		await runExport(separate(['A.md', 'B.md'], { overrideProfile: squeezed }), squeezed, h.deps, h.report);
+		expect(h.compressor.compressed).toEqual(['/out/A.pdf']);
+	});
+
+	/**
+	 * Audit finding (Low): every file was compressed with the *first* note's profile, so a folder
+	 * export mixing profiles squeezed notes that did not ask for it and skipped ones that did.
+	 */
+	it('compresses each file with the profile of the note that produced it', async () => {
+		const plain: Profile = { ...article, id: 'plain', flags: { ...article.flags, runSqueezer: false } };
+		const small: Profile = {
+			...article,
+			id: 'small',
+			flags: { ...article.flags, runSqueezer: true, squeezerProfile: '/p/small.pdfscp' },
+		};
+		const tiny: Profile = {
+			...article,
+			id: 'tiny',
+			flags: { ...article.flags, runSqueezer: true, squeezerProfile: '/p/tiny.pdfscp' },
+		};
+		const h = harness(
+			{ 'A/One.md': () => chapter('One'), 'B/Two.md': () => chapter('Two'), 'C/Three.md': () => chapter('Three') },
+			{},
+			new FakeCompressor(true),
+		);
+		const plan = separate(['A/One.md', 'B/Two.md', 'C/Three.md'], {
+			profiles: [plain, small, tiny],
+			folderProfiles: { A: 'plain', B: 'small', C: 'tiny' },
+			defaultProfileId: 'plain',
+			overrideProfile: null,
+		});
+		await runExport(plan, plain, h.deps, h.report);
+
+		expect(h.compressor.calls).toEqual([
+			['/out/B/Two.pdf', '/p/small.pdfscp'],
+			['/out/C/Three.pdf', '/p/tiny.pdfscp'],
+		]);
 	});
 });

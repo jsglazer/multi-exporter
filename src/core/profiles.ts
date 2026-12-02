@@ -398,6 +398,9 @@ const MARGIN_BOX_KEYS: [keyof PageFurniture][] = [
 	['bottomRight'],
 ];
 
+/** Where PDF Squeezer's installer puts its CLI. */
+export const DEFAULT_PDFS_PATH = '/usr/local/bin/pdfs';
+
 export function createDefaultSettings(): PluginSettings {
 	const profiles = createDefaultProfiles();
 	return {
@@ -408,6 +411,7 @@ export function createDefaultSettings(): PluginSettings {
 		lastExportDir: '',
 		imageFetchTimeoutMs: 10000,
 		openPdfAfterExport: true,
+		pdfsPath: DEFAULT_PDFS_PATH,
 	};
 }
 
@@ -497,6 +501,7 @@ export function normalizeSettings(loaded: unknown): PluginSettings {
 				: defaults.imageFetchTimeoutMs,
 		openPdfAfterExport:
 			typeof raw.openPdfAfterExport === 'boolean' ? raw.openPdfAfterExport : defaults.openPdfAfterExport,
+		pdfsPath: typeof raw.pdfsPath === 'string' && raw.pdfsPath.trim() !== '' ? raw.pdfsPath.trim() : defaults.pdfsPath,
 	};
 }
 

@@ -3,6 +3,7 @@ import type { App, SliderComponent, TFile } from 'obsidian';
 import { showDirectoryDialog } from '../adapter/obsidian-internals';
 import { planSeparateExport, singleNoteDestination } from '../core/export-plan';
 import { composeCss } from '../core/pipeline';
+import { RunGuard } from '../core/run-guard';
 import { isExcalidrawNote } from '../core/excalidraw';
 import { resolveProfileByCssClasses, resolveProfileForExcalidraw, resolveProfileForPath } from '../core/profile-resolver';
 import { structuredCloneProfile } from '../core/profiles';
@@ -24,7 +25,8 @@ export class ExportModal extends Modal {
 	private backend: PagedJsWebviewBackend | null = null;
 	private profile: Profile;
 	private status: HTMLElement | null = null;
-	private exporting = false;
+	/** Held from the click, through the folder dialog, to the end of the export. */
+	private readonly exportGuard = new RunGuard();
 	/** Output file name, without `.pdf`. Starts as the note's own name. */
 	private fileName: string;
 	/**
@@ -348,7 +350,7 @@ export class ExportModal extends Modal {
 
 	private async paginateOnce(): Promise<void> {
 		const backend = this.backend;
-		if (backend === null || this.exporting) return;
+		if (backend === null || this.exportGuard.running) return;
 		this.setStatus('Rendering…');
 
 		try {
@@ -372,9 +374,21 @@ export class ExportModal extends Modal {
 		}
 	}
 
+	/**
+	 * Export the note through the preview's own backend.
+	 *
+	 * The guard is taken before the folder dialog opens, so a second click while the dialog is
+	 * up does nothing. When the export started but the modal stays open — it failed, was
+	 * cancelled or wrote nothing — the preview is paginated again: printing re-lays the
+	 * container out for the PDF, and leaving it that way would show a preview that is no longer
+	 * what the next export would print.
+	 */
 	private async export(): Promise<void> {
-		if (this.exporting) return;
+		const ended = await this.exportGuard.run(() => this.exportOnce());
+		if (ended === 'restore-preview') void this.repaginate();
+	}
 
+	private async exportOnce(): Promise<'closed' | 'restore-preview' | 'untouched'> {
 		let outputDir: string | null;
 		try {
 			outputDir = await showDirectoryDialog('Export to folder', this.settings.lastExportDir);
@@ -382,11 +396,10 @@ export class ExportModal extends Modal {
 			// A dialog that could not be opened is a failure, not a cancellation. Saying so
 			// out loud is the difference between a bug report and a mystery.
 			this.fail(error);
-			return;
+			return 'untouched';
 		}
-		if (outputDir === null) return;
+		if (outputDir === null) return 'untouched';
 
-		this.exporting = true;
 		this.setStatus('Exporting…');
 		try {
 			// The export prints through the preview's own backend, so a pagination still in
@@ -422,13 +435,19 @@ export class ExportModal extends Modal {
 			void this.service.saveSettings();
 
 			const written = outcome.written[0];
-			this.setStatus(written ?? 'Nothing written.');
 			// Close on success only: a failure leaves the modal up so its message can be read.
-			if (written !== undefined && !outcome.cancelled) this.close();
+			if (written !== undefined && !outcome.cancelled && outcome.report.errors.length === 0) {
+				this.close();
+				return 'closed';
+			}
+			const firstError = outcome.report.errors[0];
+			this.setStatus(
+				outcome.cancelled ? 'Export cancelled.' : firstError !== undefined ? `Export failed: ${firstError.message}` : (written ?? 'Nothing written.'),
+			);
+			return 'restore-preview';
 		} catch (error) {
 			this.fail(error);
-		} finally {
-			this.exporting = false;
+			return 'restore-preview';
 		}
 	}
 

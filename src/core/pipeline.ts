@@ -18,7 +18,7 @@ import { buildOutline, mergeDocumentOutlines } from './outline';
 import type { HeadingRef, OutlineNode } from './outline';
 import { BASE_DOCUMENT_CSS, buildPageCss } from './page-css';
 import { ExportReport } from './report';
-import type { ExportItem, FileWriter } from './writer';
+import type { FileWriter } from './writer';
 import { writeExportItems } from './writer';
 import type { Profile } from './types';
 
@@ -184,6 +184,17 @@ export async function runExport(
 	}
 }
 
+/**
+ * One PDF per note, each **written the moment it is produced**.
+ *
+ * Holding every PDF until the end meant one bad note (a render that threw, a webview that
+ * died on note 37 of 40) discarded all the notes that had already succeeded, and a cancel
+ * did the same. Now a failing note is recorded as an error and the run moves on, and a
+ * cancel stops after the files already on disk — which stay there and are reported.
+ *
+ * Each file is compressed with the profile of the note that produced it: a folder export can
+ * mix profiles, and only some of them may ask for PDF Squeezer.
+ */
 async function runSeparate(
 	plan: ExportPlan,
 	citeKeySet: ReadonlySet<string>,
@@ -192,35 +203,60 @@ async function runSeparate(
 	cancelled: () => boolean,
 	progress: (fraction: number, label: string) => void,
 ): Promise<PipelineOutcome> {
-	const items: ExportItem[] = [];
+	const written: { path: string; profile: Profile }[] = [];
 	let pageCount = 0;
+	const paths = (): string[] => written.map((entry) => entry.path);
 
-	for (let index = 0; index < plan.notes.length; index++) {
-		if (cancelled()) throw new ExportCancelled();
-		const note = plan.notes[index];
-		if (note === undefined || note.destination === null) continue;
+	try {
+		for (let index = 0; index < plan.notes.length; index++) {
+			if (cancelled()) throw new ExportCancelled();
+			const note = plan.notes[index];
+			if (note === undefined || note.destination === null) continue;
 
-		progress(index / plan.notes.length, note.sourcePath);
+			progress(index / plan.notes.length, note.sourcePath);
 
-		const prepared = await prepareDocument(note, citeKeySet, deps, report);
-		const css = composeCss(note.profile);
-		const result = await deps.backend.export({
-			documents: [prepared],
-			profile: note.profile,
-			css,
-			...(deps.isCancelled === undefined ? {} : { isCancelled: deps.isCancelled }),
-		});
+			try {
+				const prepared = await prepareDocument(note, citeKeySet, deps, report);
+				const result = await deps.backend.export({
+					documents: [prepared],
+					profile: note.profile,
+					css: composeCss(note.profile),
+					...(deps.isCancelled === undefined ? {} : { isCancelled: deps.isCancelled }),
+				});
 
-		const outline = buildOutline(result.headings);
-		const pdf = outline.length === 0 ? result.pdf : await deps.outline.inject(result.pdf, outline);
-		items.push({ destination: note.destination, sourcePath: note.sourcePath, bytes: pdf });
-		pageCount += result.pageCount;
+				const outline = buildOutline(result.headings);
+				const pdf = outline.length === 0 ? result.pdf : await deps.outline.inject(result.pdf, outline);
+				const outcome = await writeExportItems(
+					[{ destination: note.destination, sourcePath: note.sourcePath, bytes: pdf }],
+					deps.writer,
+					report,
+				);
+				for (const path of outcome.written) written.push({ path, profile: note.profile });
+				pageCount += result.pageCount;
+			} catch (error) {
+				if (error instanceof ExportCancelled) throw error;
+				report.error('note-export-failed', `This note could not be exported: ${describeError(error)}`, note.sourcePath);
+			}
+		}
+	} catch (error) {
+		if (!(error instanceof ExportCancelled)) throw error;
+		report.info(
+			'cancelled',
+			written.length === 0
+				? 'Export cancelled.'
+				: `Export cancelled. The ${written.length} file${written.length === 1 ? '' : 's'} already written ${written.length === 1 ? 'was' : 'were'} kept.`,
+		);
+		await compressEach(written, deps, report);
+		return { written: paths(), pageCount, report, cancelled: true };
 	}
 
-	progress(1, 'Writing');
-	const outcome = await writeExportItems(items, deps.writer, report);
-	await compressAll(outcome.written, plan.notes[0]?.profile ?? null, deps, report);
-	return { written: outcome.written, pageCount, report, cancelled: false };
+	progress(1, 'Compressing');
+	await compressEach(written, deps, report);
+	return { written: paths(), pageCount, report, cancelled: false };
+}
+
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 async function runMerged(
@@ -272,7 +308,11 @@ async function runMerged(
 		deps.writer,
 		report,
 	);
-	await compressAll(outcome.written, profile, deps, report);
+	await compressEach(
+		outcome.written.map((path) => ({ path, profile })),
+		deps,
+		report,
+	);
 	progress(1, 'Done');
 	return { written: outcome.written, pageCount: result.pageCount, report, cancelled: false };
 }
@@ -415,19 +455,20 @@ export function composeCss(profile: Profile): string {
 	return `${BASE_DOCUMENT_CSS}\n\n${buildPageCss(profile.page)}\n\n${profile.stylesheet}`;
 }
 
-async function compressAll(
-	written: readonly string[],
-	profile: Profile | null,
+/** Compress each written file with the profile of the note that produced it. */
+async function compressEach(
+	written: readonly { path: string; profile: Profile }[],
 	deps: PipelineDeps,
 	report: ExportReport,
 ): Promise<void> {
-	if (profile === null || !profile.flags.runSqueezer || written.length === 0) return;
+	const wanted = written.filter((entry) => entry.profile.flags.runSqueezer);
+	if (wanted.length === 0) return;
 	if (!(await deps.compressor.isInstalled())) {
 		report.once('info', 'squeezer-missing', 'PDF Squeezer (pdfs) is not installed, so compression was skipped.');
 		return;
 	}
-	for (const filePath of written) {
-		const ok = await deps.compressor.compress(filePath, profile.flags.squeezerProfile);
-		if (!ok) report.warn('squeezer-failed', 'PDF Squeezer could not compress this file.', filePath);
+	for (const { path, profile } of wanted) {
+		const ok = await deps.compressor.compress(path, profile.flags.squeezerProfile);
+		if (!ok) report.warn('squeezer-failed', 'PDF Squeezer could not compress this file.', path);
 	}
 }

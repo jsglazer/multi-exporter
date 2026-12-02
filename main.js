@@ -4469,15 +4469,22 @@ var RETRY_INTERVAL_MS = 150;
 var READY_TIMEOUT_MS = 15e3;
 var PREVIEW_CONTAINER_CLASS = "mx-preview-container";
 var PREVIEW_OFFSCREEN_CLASS = "mx-preview-offscreen";
+var PREVIEW_PARTITION = "multi-exporter-preview";
+var PREVIEW_WEB_PREFERENCES = "contextIsolation=no,sandbox=yes,javascript=yes";
 function createPreviewWebview(parent, partition) {
   const document2 = parent.ownerDocument;
   const element = document2.createElement("webview");
   element.setAttribute("class", PREVIEW_CONTAINER_CLASS);
   element.setAttribute("partition", partition);
   element.setAttribute("nodeintegration", "off");
-  element.setAttribute("webpreferences", "contextIsolation=no,sandbox=no,javascript=yes");
+  element.setAttribute("webpreferences", PREVIEW_WEB_PREFERENCES);
   element.setAttribute("disableblinkfeatures", "Auxclick");
   element.setAttribute("src", "about:blank");
+  element.addEventListener("will-navigate", () => {
+    var _a;
+    console.warn("[multi-exporter] blocked the preview from navigating away from its own document.");
+    (_a = element.stop) == null ? void 0 : _a.call(element);
+  });
   parent.appendChild(element);
   let destroyed = false;
   const readyPromise = new Promise((resolve) => {
@@ -5168,6 +5175,7 @@ var MARGIN_BOX_KEYS = [
   ["bottomCenter"],
   ["bottomRight"]
 ];
+var DEFAULT_PDFS_PATH = "/usr/local/bin/pdfs";
 function createDefaultSettings() {
   var _a, _b;
   const profiles = createDefaultProfiles();
@@ -5178,7 +5186,8 @@ function createDefaultSettings() {
     folderProfiles: {},
     lastExportDir: "",
     imageFetchTimeoutMs: 1e4,
-    openPdfAfterExport: true
+    openPdfAfterExport: true,
+    pdfsPath: DEFAULT_PDFS_PATH
   };
 }
 function makeProfileId(name, existing) {
@@ -5237,7 +5246,8 @@ function normalizeSettings(loaded) {
     folderProfiles,
     lastExportDir: typeof raw.lastExportDir === "string" ? raw.lastExportDir : "",
     imageFetchTimeoutMs: typeof raw.imageFetchTimeoutMs === "number" && raw.imageFetchTimeoutMs > 0 ? raw.imageFetchTimeoutMs : defaults.imageFetchTimeoutMs,
-    openPdfAfterExport: typeof raw.openPdfAfterExport === "boolean" ? raw.openPdfAfterExport : defaults.openPdfAfterExport
+    openPdfAfterExport: typeof raw.openPdfAfterExport === "boolean" ? raw.openPdfAfterExport : defaults.openPdfAfterExport,
+    pdfsPath: typeof raw.pdfsPath === "string" && raw.pdfsPath.trim() !== "" ? raw.pdfsPath.trim() : defaults.pdfsPath
   };
 }
 function normalizeProfile(raw) {
@@ -5693,21 +5703,32 @@ function isNodeLike(value) {
 
 // src/core/base64.ts
 var ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var ALPHABET_CODES = Array.from(ALPHABET, (char) => char.charCodeAt(0));
+var PAD = "=".charCodeAt(0);
+var BASE64_CHUNK_BYTES = 3 * 8192;
 function encodeBase64(bytes) {
+  const parts = [];
+  for (let start = 0; start < bytes.length; start += BASE64_CHUNK_BYTES) {
+    parts.push(encodeChunk(bytes, start, Math.min(start + BASE64_CHUNK_BYTES, bytes.length)));
+  }
+  return parts.join("");
+}
+function encodeChunk(bytes, start, end) {
   var _a, _b, _c, _d, _e, _f, _g;
-  let out = "";
-  for (let i3 = 0; i3 < bytes.length; i3 += 3) {
+  const codes = new Array(Math.ceil((end - start) / 3) * 4);
+  let out = 0;
+  for (let i3 = start; i3 < end; i3 += 3) {
     const b0 = (_a = bytes[i3]) != null ? _a : 0;
     const b1 = (_b = bytes[i3 + 1]) != null ? _b : 0;
     const b2 = (_c = bytes[i3 + 2]) != null ? _c : 0;
     const triple = b0 << 16 | b1 << 8 | b2;
-    const remaining = bytes.length - i3;
-    out += (_d = ALPHABET[triple >> 18 & 63]) != null ? _d : "";
-    out += (_e = ALPHABET[triple >> 12 & 63]) != null ? _e : "";
-    out += remaining > 1 ? (_f = ALPHABET[triple >> 6 & 63]) != null ? _f : "" : "=";
-    out += remaining > 2 ? (_g = ALPHABET[triple & 63]) != null ? _g : "" : "=";
+    const remaining = end - i3;
+    codes[out++] = (_d = ALPHABET_CODES[triple >> 18 & 63]) != null ? _d : PAD;
+    codes[out++] = (_e = ALPHABET_CODES[triple >> 12 & 63]) != null ? _e : PAD;
+    codes[out++] = remaining > 1 ? (_f = ALPHABET_CODES[triple >> 6 & 63]) != null ? _f : PAD : PAD;
+    codes[out++] = remaining > 2 ? (_g = ALPHABET_CODES[triple & 63]) != null ? _g : PAD : PAD;
   }
-  return out;
+  return String.fromCharCode.apply(null, codes);
 }
 function toDataUri(mimeType, bytes) {
   return `data:${mimeType};base64,${encodeBase64(bytes)}`;
@@ -5718,24 +5739,32 @@ var PLACEHOLDER_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABC
 function isAlreadyInline(src) {
   return src.startsWith("data:") || src.startsWith("blob:");
 }
+var IMAGE_FETCH_CONCURRENCY = 4;
+var MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+function exceedsImageCap(byteLength, limit = MAX_IMAGE_BYTES) {
+  return byteLength !== null && Number.isFinite(byteLength) && byteLength > limit;
+}
 async function inlineImages(root, source, report, options) {
+  var _a, _b;
   const substitutions = [];
   let inlined = 0;
   let failed = 0;
   let skipped = 0;
-  const cache = /* @__PURE__ */ new Map();
-  for (const element of toArray(root.querySelectorAll("img"))) {
-    const src = element.getAttribute("src");
-    if (src === null || src === "" || isAlreadyInline(src)) {
+  const images = toArray(root.querySelectorAll("img")).map(
+    (element) => {
+      const src = element.getAttribute("src");
+      return { element, src: src === null || src === "" || isAlreadyInline(src) ? null : src };
+    }
+  );
+  const unique = [...new Set(images.flatMap((image) => image.src === null ? [] : [image.src]))];
+  const fetched = await fetchBounded(unique, source, options.timeoutMs, (_a = options.concurrency) != null ? _a : IMAGE_FETCH_CONCURRENCY);
+  for (const { element, src } of images) {
+    if (src === null) {
       skipped++;
       continue;
     }
-    let fetched = cache.get(src);
-    if (fetched === void 0) {
-      fetched = await source.fetch(src, options.timeoutMs);
-      cache.set(src, fetched);
-    }
-    if (fetched === null) {
+    const image = (_b = fetched.get(src)) != null ? _b : null;
+    if (image === null) {
       failed++;
       substitutions.push({ element, originalSrc: src, dataUri: PLACEHOLDER_IMAGE, failed: true });
       report.warn("image-inline-failed", "Image could not be fetched; a placeholder was substituted.", src);
@@ -5745,11 +5774,31 @@ async function inlineImages(root, source, report, options) {
     substitutions.push({
       element,
       originalSrc: src,
-      dataUri: toDataUri(fetched.mimeType, fetched.bytes),
+      dataUri: toDataUri(image.mimeType, image.bytes),
       failed: false
     });
   }
   return { substitutions, inlined, failed, skipped };
+}
+async function fetchBounded(srcs, source, timeoutMs, limit) {
+  const results = /* @__PURE__ */ new Map();
+  let next = 0;
+  const worker = async () => {
+    while (next < srcs.length) {
+      const src = srcs[next++];
+      if (src === void 0) continue;
+      let image;
+      try {
+        image = await source.fetch(src, timeoutMs);
+      } catch (e) {
+        image = null;
+      }
+      results.set(src, image !== null && exceedsImageCap(image.bytes.byteLength) ? null : image);
+    }
+  };
+  const workers = Math.max(1, Math.min(Math.floor(limit) || 1, srcs.length));
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return results;
 }
 function guessImageMimeType(src) {
   var _a;
@@ -5867,6 +5916,9 @@ var ExportReport = class {
 };
 
 // src/core/writer.ts
+function isAlreadyExists(error2) {
+  return typeof error2 === "object" && error2 !== null && error2.code === "EEXIST";
+}
 function dirNameOf(filePath) {
   const slash = filePath.lastIndexOf("/");
   if (slash === -1) return "";
@@ -5883,8 +5935,17 @@ async function writeExportItems(items, writer, report) {
   for (const item of items) {
     const dir = dirNameOf(item.destination);
     if (dir !== "" && dir !== "/") await writer.ensureDir(dir);
-    const destination = await uniqueDestination(item.destination, writer, claimed);
-    claimed.add(destination);
+    let destination = await uniqueDestination(item.destination, writer, claimed);
+    for (; ; ) {
+      claimed.add(destination);
+      try {
+        await writer.writeFile(destination, item.bytes);
+        break;
+      } catch (error2) {
+        if (!isAlreadyExists(error2)) throw error2;
+        destination = await uniqueDestination(item.destination, writer, claimed);
+      }
+    }
     if (destination !== item.destination) {
       renamed.push([item.destination, destination]);
       report.warn(
@@ -5893,7 +5954,6 @@ async function writeExportItems(items, writer, report) {
         item.sourcePath
       );
     }
-    await writer.writeFile(destination, item.bytes);
     written.push(destination);
   }
   return { written, renamed };
@@ -5953,31 +6013,52 @@ async function runExport(plan, profileFallback, deps, report = new ExportReport(
   }
 }
 async function runSeparate(plan, citeKeySet, deps, report, cancelled, progress) {
-  var _a, _b;
-  const items = [];
+  const written = [];
   let pageCount = 0;
-  for (let index = 0; index < plan.notes.length; index++) {
-    if (cancelled()) throw new ExportCancelled();
-    const note = plan.notes[index];
-    if (note === void 0 || note.destination === null) continue;
-    progress(index / plan.notes.length, note.sourcePath);
-    const prepared = await prepareDocument(note, citeKeySet, deps, report);
-    const css = composeCss(note.profile);
-    const result = await deps.backend.export({
-      documents: [prepared],
-      profile: note.profile,
-      css,
-      ...deps.isCancelled === void 0 ? {} : { isCancelled: deps.isCancelled }
-    });
-    const outline = buildOutline(result.headings);
-    const pdf = outline.length === 0 ? result.pdf : await deps.outline.inject(result.pdf, outline);
-    items.push({ destination: note.destination, sourcePath: note.sourcePath, bytes: pdf });
-    pageCount += result.pageCount;
+  const paths = () => written.map((entry) => entry.path);
+  try {
+    for (let index = 0; index < plan.notes.length; index++) {
+      if (cancelled()) throw new ExportCancelled();
+      const note = plan.notes[index];
+      if (note === void 0 || note.destination === null) continue;
+      progress(index / plan.notes.length, note.sourcePath);
+      try {
+        const prepared = await prepareDocument(note, citeKeySet, deps, report);
+        const result = await deps.backend.export({
+          documents: [prepared],
+          profile: note.profile,
+          css: composeCss(note.profile),
+          ...deps.isCancelled === void 0 ? {} : { isCancelled: deps.isCancelled }
+        });
+        const outline = buildOutline(result.headings);
+        const pdf = outline.length === 0 ? result.pdf : await deps.outline.inject(result.pdf, outline);
+        const outcome = await writeExportItems(
+          [{ destination: note.destination, sourcePath: note.sourcePath, bytes: pdf }],
+          deps.writer,
+          report
+        );
+        for (const path of outcome.written) written.push({ path, profile: note.profile });
+        pageCount += result.pageCount;
+      } catch (error2) {
+        if (error2 instanceof ExportCancelled) throw error2;
+        report.error("note-export-failed", `This note could not be exported: ${describeError(error2)}`, note.sourcePath);
+      }
+    }
+  } catch (error2) {
+    if (!(error2 instanceof ExportCancelled)) throw error2;
+    report.info(
+      "cancelled",
+      written.length === 0 ? "Export cancelled." : `Export cancelled. The ${written.length} file${written.length === 1 ? "" : "s"} already written ${written.length === 1 ? "was" : "were"} kept.`
+    );
+    await compressEach(written, deps, report);
+    return { written: paths(), pageCount, report, cancelled: true };
   }
-  progress(1, "Writing");
-  const outcome = await writeExportItems(items, deps.writer, report);
-  await compressAll(outcome.written, (_b = (_a = plan.notes[0]) == null ? void 0 : _a.profile) != null ? _b : null, deps, report);
-  return { written: outcome.written, pageCount, report, cancelled: false };
+  progress(1, "Compressing");
+  await compressEach(written, deps, report);
+  return { written: paths(), pageCount, report, cancelled: false };
+}
+function describeError(error2) {
+  return error2 instanceof Error ? error2.message : String(error2);
 }
 async function runMerged(plan, profile, citeKeySet, deps, report, cancelled, progress) {
   var _a, _b;
@@ -6018,7 +6099,11 @@ async function runMerged(plan, profile, citeKeySet, deps, report, cancelled, pro
     deps.writer,
     report
   );
-  await compressAll(outcome.written, profile, deps, report);
+  await compressEach(
+    outcome.written.map((path) => ({ path, profile })),
+    deps,
+    report
+  );
   progress(1, "Done");
   return { written: outcome.written, pageCount: result.pageCount, report, cancelled: false };
 }
@@ -6093,15 +6178,16 @@ ${buildPageCss(profile.page)}
 
 ${profile.stylesheet}`;
 }
-async function compressAll(written, profile, deps, report) {
-  if (profile === null || !profile.flags.runSqueezer || written.length === 0) return;
+async function compressEach(written, deps, report) {
+  const wanted = written.filter((entry) => entry.profile.flags.runSqueezer);
+  if (wanted.length === 0) return;
   if (!await deps.compressor.isInstalled()) {
     report.once("info", "squeezer-missing", "PDF Squeezer (pdfs) is not installed, so compression was skipped.");
     return;
   }
-  for (const filePath of written) {
-    const ok = await deps.compressor.compress(filePath, profile.flags.squeezerProfile);
-    if (!ok) report.warn("squeezer-failed", "PDF Squeezer could not compress this file.", filePath);
+  for (const { path, profile } of wanted) {
+    const ok = await deps.compressor.compress(path, profile.flags.squeezerProfile);
+    if (!ok) report.warn("squeezer-failed", "PDF Squeezer could not compress this file.", path);
   }
 }
 
@@ -6119,8 +6205,9 @@ var NodeFileWriter = class {
       return false;
     }
   }
+  /** Exclusive create: rejects with `EEXIST` rather than overwrite an existing file. */
   async writeFile(filePath, data) {
-    await (0, import_promises.writeFile)(filePath, data);
+    await (0, import_promises.writeFile)(filePath, data, { flag: "wx" });
   }
 };
 
@@ -6143,13 +6230,17 @@ var ObsidianImageSource = class {
    * It has no timeout of its own, so one is raced against it.
    */
   async fetchRemote(url, timeoutMs) {
-    var _a, _b;
+    var _a, _b, _c, _d;
     const request = (0, import_obsidian.requestUrl)({ url, method: "GET", throw: false });
     const response = await withTimeout(request, timeoutMs);
     if (response === null || response.status < 200 || response.status >= 300) return null;
-    const contentType = (_a = response.headers["content-type"]) != null ? _a : response.headers["Content-Type"];
-    const mimeType = typeof contentType === "string" && contentType.startsWith("image/") ? (_b = contentType.split(";")[0]) != null ? _b : guessImageMimeType(url) : guessImageMimeType(url);
-    return { mimeType, bytes: new Uint8Array(response.arrayBuffer) };
+    const declared = Number((_b = (_a = response.headers["content-length"]) != null ? _a : response.headers["Content-Length"]) != null ? _b : NaN);
+    if (exceedsImageCap(Number.isNaN(declared) ? null : declared)) return null;
+    const body = response.arrayBuffer;
+    if (exceedsImageCap(body.byteLength)) return null;
+    const contentType = (_c = response.headers["content-type"]) != null ? _c : response.headers["Content-Type"];
+    const mimeType = typeof contentType === "string" && contentType.startsWith("image/") ? (_d = contentType.split(";")[0]) != null ? _d : guessImageMimeType(url) : guessImageMimeType(url);
+    return { mimeType, bytes: new Uint8Array(body) };
   }
   /**
    * A vault image. Obsidian rewrites embedded images to `app://` URLs carrying the real
@@ -6158,7 +6249,7 @@ var ObsidianImageSource = class {
    */
   async fetchLocal(src) {
     const file = this.resolveFile(src);
-    if (file === null) return null;
+    if (file === null || exceedsImageCap(file.stat.size)) return null;
     const bytes = new Uint8Array(await this.app.vault.readBinary(file));
     return { mimeType: guessImageMimeType(file.path), bytes };
   }
@@ -39687,22 +39778,19 @@ function fitScaleScript(axis, pagesWide = 1) {
 // src/shell/mathjax.ts
 var MATHJAX_STYLE_ID = "MJX-CHTML-styles";
 var MATH_MARKER = "<mjx-container";
-var cachedCss = null;
 var fontCache = /* @__PURE__ */ new Map();
 function containsMath(html) {
   return html.includes(MATH_MARKER);
 }
-async function mathJaxCss(html) {
+async function mathJaxCss(html, readSheet = readStyleSheet) {
   if (!containsMath(html)) return "";
-  if (cachedCss !== null) return cachedCss;
   try {
-    const source = readStyleSheet();
-    cachedCss = source === "" ? "" : await inlineFonts(source);
+    const source = readSheet();
+    return source === "" ? "" : await inlineFonts(source);
   } catch (error2) {
     console.warn("[multi-exporter] MathJax styles could not be collected; formulas may print blank.", error2);
-    cachedCss = "";
+    return "";
   }
-  return cachedCss;
 }
 function readStyleSheet() {
   var _a, _b, _c;
@@ -39758,398 +39846,14 @@ function fontMimeType(url) {
   return "application/octet-stream";
 }
 
-// src/shell/pagedjs-backend.ts
+// src/shell/guest-scripts.ts
 var READY_FLAG = "__mxPagedReady";
-var PAGINATION_POLL_MS = 1e3;
-var PAGINATION_STALL_MS = 9e4;
-var RUNAWAY_PAGE_CEILING = 5e3;
-var MIN_PRINT_SCALE = 0.4;
-function clampScale(value) {
-  if (!Number.isFinite(value) || value <= 0) return 1;
-  return Math.min(2, Math.max(MIN_PRINT_SCALE, value));
-}
-var PagedJsWebviewBackend = class {
-  constructor(host) {
-    this.host = host;
-    this.id = PAGEDJS_BACKEND_ID;
-    this.label = "paged.js (webview)";
-    this.webview = null;
-    this.disposed = false;
-    /** The page config the container was last paginated against, for `printPreview`'s orientation. */
-    this.lastPage = null;
-  }
-  /**
-   * The single container, created once and reused for every note in a bulk export.
-   *
-   * Never N webviews: each one owns a renderer process, and a 200-note folder export that
-   * creates 200 of them will take the machine with it.
-   */
-  container() {
-    var _a;
-    if (this.disposed) throw new Error("Backend disposed.");
-    (_a = this.webview) != null ? _a : this.webview = createPreviewWebview(this.host, "persist:multi-exporter-preview");
-    return this.webview;
-  }
-  /**
-   * Throw the guest away so the next call builds a fresh one.
-   *
-   * Distinct from `dispose()`, which retires the backend for good. Destroying the webview
-   * without also dropping the reference leaves `container()` handing back a dead object, and
-   * every later call fails with "The preview webview has been destroyed" — turning one
-   * recoverable failure into a permanently broken modal.
-   */
-  resetGuest() {
-    var _a;
-    (_a = this.webview) == null ? void 0 : _a.destroy();
-    this.webview = null;
-  }
-  /** Keep the container off-screen (never `display: none`) while a bulk export runs. */
-  setOffscreen(offscreen) {
-    var _a;
-    (_a = this.webview) == null ? void 0 : _a.setOffscreen(offscreen);
-  }
-  async paginate(request) {
-    this.lastPage = request.page;
-    return await this.withGuestRecovery("the preview", async () => {
-      const webview = this.container();
-      await this.ensurePolyfill(webview);
-      const map = await this.paginateToTarget(webview, request.html, request.css, request.page, true);
-      await this.applyNumbering(webview, request.page.pageNumbering, map.pageCount);
-      await this.reportOverflow(webview);
-      await webview.run(FIT_PREVIEW_SCRIPT);
-      return map;
-    });
-  }
-  /**
-   * Run something against the guest; if the guest *died*, build a new one and try once.
-   *
-   * A `<webview>`'s guest is a separate renderer process and it can go away underneath a
-   * call in flight — it is destroyed while a script is running, or it crashes outright.
-   * Every later call then rejects with a message about a disposed frame or a destroyed
-   * WebContents: the preview reports a failure a fresh webview would not have had, and stays
-   * broken until the modal is closed and reopened. Rebuilding is cheap — the polyfill is
-   * re-injected on demand — so the transient case heals itself.
-   *
-   * A second failure of the same kind is *not* transient: the content itself is killing the
-   * renderer, and no third attempt will change that.
-   *
-   * What must **not** reach here is an ordinary exception thrown by the injected script.
-   * Electron wraps those in the same `GUEST_VIEW_MANAGER_CALL` framing as a dead guest, and
-   * treating the framing as the signal made every paged.js error look like a crashed process:
-   * a healthy webview was destroyed, the work re-run, the identical error hit again, and the
-   * user told the process had died twice. `isGuestGoneError` matches the death itself now,
-   * never the wrapper.
-   */
-  async withGuestRecovery(subject, action) {
-    try {
-      return await action();
-    } catch (error2) {
-      if (this.disposed || !isGuestGoneError(error2)) throw error2;
-      console.warn("[multi-exporter] the preview webview died during %s; rebuilding it and retrying once.", subject, error2);
-      this.resetGuest();
-      try {
-        return await action();
-      } catch (retryError) {
-        if (!isGuestGoneError(retryError)) throw retryError;
-        throw new Error(
-          `The preview's renderer process died while paginating ${subject}, twice \u2014 a fresh one did not survive either, so the content itself is what is killing it. A very large image or an enormous note is the usual cause; try the export again with that note excluded. (Electron said: ${retryError instanceof Error ? retryError.message : String(retryError)})`
-        );
-      }
-    }
-  }
-  async export(request) {
-    return await this.withGuestRecovery("the export", () => this.exportOnce(request));
-  }
-  /**
-   * Send the already-paginated preview to the OS print dialog, instead of writing a PDF file.
-   *
-   * Reuses the same container `export()` prints — there is no second render path, for the
-   * same reason `export()` never recreates it: the preview is the output. Only callable once
-   * something has actually been paginated into it.
-   */
-  printPreview() {
-    var _a;
-    if (this.webview === null) throw new Error("Nothing has been paginated yet \u2014 refresh the preview first.");
-    this.webview.print({
-      printBackground: true,
-      landscape: ((_a = this.lastPage) == null ? void 0 : _a.orientation) === "landscape",
-      margins: { marginType: "none" }
-    });
-  }
-  async exportOnce(request) {
-    var _a, _b, _c;
-    const webview = this.container();
-    const cancelled = () => {
-      var _a2;
-      return ((_a2 = request.isCancelled) == null ? void 0 : _a2.call(request)) === true;
-    };
-    if (cancelled()) throw new ExportCancelled();
-    await this.ensurePolyfill(webview);
-    const html = wrapDocumentSections(request.documents);
-    (_a = request.onProgress) == null ? void 0 : _a.call(request, 0.1, "Paginating");
-    const map = await this.paginateToTarget(
-      webview,
-      html,
-      request.css,
-      request.profile.page,
-      false,
-      request.isCancelled
-    );
-    if (cancelled()) throw new ExportCancelled();
-    const documentStartPages = await webview.run(DOCUMENT_START_PAGES_SCRIPT);
-    await this.applyNumbering(webview, request.profile.page.pageNumbering, map.pageCount, documentStartPages);
-    if (cancelled()) throw new ExportCancelled();
-    (_b = request.onProgress) == null ? void 0 : _b.call(request, 0.7, "Printing");
-    const scale2 = await this.resolveScale(webview, request.profile.page);
-    const pdf = await webview.printToPdf({
-      printBackground: true,
-      // The furniture is already elements in the paginated DOM, so Chromium is asked
-      // to print exactly what is on screen: CSS page size, zero margins, no header or
-      // footer template. Its template API could not express this furniture anyway.
-      preferCSSPageSize: true,
-      margins: { marginType: "none" },
-      landscape: request.profile.page.orientation === "landscape",
-      scale: scale2
-    });
-    if (cancelled()) throw new ExportCancelled();
-    (_c = request.onProgress) == null ? void 0 : _c.call(request, 0.85, "Building outline");
-    return { pdf, pageCount: map.pageCount, headings: map.headings, documentStartPages };
-  }
-  /**
-   * Paginate, and keep paginating until the document fits the page target.
-   *
-   * With no target — the ordinary case, and every case before this existed — it is one
-   * pagination and one page map, exactly as it was. With one, it is a bounded search: the
-   * page count is a fact about the laid-out document and cannot be predicted from the
-   * source, so the only way to hit a number of pages is to lay it out, count, lay it out
-   * smaller, and count again. `core/fit-pages.ts` owns the arithmetic and the bounds; this
-   * owns the guest.
-   *
-   * The preview runs the identical loop, because the preview is the output. A preview that
-   * skipped it would show the eleven pages the export is about to turn into eight.
-   *
-   * A target that cannot be met inside the scale floor is reported to the console and the
-   * export finishes at the floor: a readable document of the wrong length beats an
-   * unreadable one of the right length, and failing the export outright over a page count
-   * would be worse than either.
-   */
-  async paginateToTarget(webview, html, css, page, previewChrome, isCancelled) {
-    const mathCss = await mathJaxCss(html);
-    const layOut = async (scale3) => {
-      await this.runPagination(
-        webview,
-        paginateScript(html, css + contentScaleCss(scale3), previewChrome, mathCss),
-        isCancelled
-      );
-      return await this.readPageMap(webview);
-    };
-    let scale2 = layoutZoom(page);
-    let map = await layOut(scale2);
-    const target = page.fitToPage === true ? clampPagesTall(page.fitPagesTall) : 0;
-    if (target === 0) return map;
-    for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt++) {
-      const next = nextContentScale(scale2, map.pageCount, target);
-      if (next === null) break;
-      scale2 = next;
-      map = await layOut(scale2);
-    }
-    if (map.pageCount > target) {
-      console.warn(
-        "[multi-exporter] fit to %d page(s) was not reached: %d pages at content scale %s. Something in the document will not lay out any smaller.",
-        target,
-        map.pageCount,
-        scale2
-      );
-    }
-    return map;
-  }
-  /**
-   * Paginate, watching it.
-   *
-   * Pagination is one `executeJavaScript` call that can take a while and, when something
-   * goes wrong inside the paginator, never returns at all. Awaiting it bare — which is what
-   * this used to do — makes that failure invisible and inescapable: no error, no timeout,
-   * and the export modal's Cancel button does nothing, because `isCancelled` is only ever
-   * read *between* stages. A merged export that stops at "Paginating" then stays there
-   * forever is that gap, not a mystery.
-   *
-   * So the call is raced against a poll of the guest's own page count, which is the one
-   * number that says what the paginator is actually doing:
-   *
-   * - **climbing past any plausible length** — the paginator is generating pages it will
-   *   never stop generating, usually because a break rule keeps pushing the same content
-   *   forward. Named as runaway rather than reported as a timeout.
-   * - **not moving for a long time** — stuck laying out a single page.
-   * - **not answering the poll at all** — the guest is locked synchronously, which the stall
-   *   branch catches too, since the count cannot change either.
-   *
-   * Any of the three destroys the webview. That is deliberate: the runaway work is happening
-   * in another process, and letting go of the promise would leave it burning a core until
-   * Obsidian quits. `withGuestRecovery` builds a fresh one on the next attempt.
-   */
-  async runPagination(webview, script, isCancelled) {
-    let settled = false;
-    const run2 = webview.run(script).then(() => {
-      settled = true;
-    }).catch((error2) => {
-      settled = true;
-      throw error2;
-    });
-    run2.catch(() => void 0);
-    const abort = async (message) => {
-      const where = await Promise.race([
-        webview.run(STALL_SNAPSHOT_SCRIPT).catch(() => null),
-        new Promise((resolve) => window.setTimeout(() => resolve(null), STALL_SNAPSHOT_TIMEOUT_MS))
-      ]);
-      console.error("[multi-exporter] pagination gave up; last known state:", where);
-      this.resetGuest();
-      throw new Error(`${message}${describeStall(where)}`);
-    };
-    let pages = 0;
-    let lastChange = Date.now();
-    while (!settled) {
-      await new Promise((resolve) => window.setTimeout(resolve, PAGINATION_POLL_MS));
-      if (settled) break;
-      if ((isCancelled == null ? void 0 : isCancelled()) === true) {
-        this.resetGuest();
-        throw new ExportCancelled();
-      }
-      const observed = await webview.run(PAGE_COUNT_SCRIPT).catch(() => pages);
-      if (observed !== pages) {
-        pages = observed;
-        lastChange = Date.now();
-      }
-      if (pages > RUNAWAY_PAGE_CEILING) {
-        await abort(
-          `Pagination ran away: ${pages} pages and still going, which is past anything a real document produces. A break rule is almost certainly pushing the same content forward forever \u2014 try turning off \u201CKeep headings with their text\u201D in the profile\u2019s Page settings, or removing its break-before / break-after rules.`
-        );
-      }
-      if (Date.now() - lastChange > PAGINATION_STALL_MS) {
-        await abort(
-          `Pagination stopped making progress after ${pages} page${pages === 1 ? "" : "s"} and was given up on after ${Math.round(PAGINATION_STALL_MS / 1e3)}s. The paginator is stuck on a single page \u2014 usually one element it cannot fit and cannot break. Check the developer console for a paged.js error.`
-        );
-      }
-    }
-    try {
-      await run2;
-    } catch (error2) {
-      throw await this.describePaginationFailure(webview, error2);
-    }
-  }
-  /**
-   * Say that the *paginator* threw, and where it was when it did.
-   *
-   * paged.js's errors are written for someone reading its source: csstree's `item doesn't
-   * belong to list`, thrown out of the polisher by a stylesheet whose selector list trips two
-   * rule handlers at once, is a true sentence about a linked list and tells the user nothing
-   * about their profile. The stage marker is what turns it into a location — a throw at
-   * `preview-called` with no pages is the stylesheet, one at `laying-out-page` is the content.
-   */
-  async describePaginationFailure(webview, error2) {
-    if (this.disposed || isGuestGoneError(error2)) return error2 instanceof Error ? error2 : new Error(String(error2));
-    const message = error2 instanceof Error ? error2.message : String(error2);
-    const where = await webview.run(STALL_SNAPSHOT_SCRIPT).catch(() => null);
-    console.error("[multi-exporter] paged.js threw during pagination; last known state:", where, error2);
-    const stage = (where == null ? void 0 : where.stage) === null || (where == null ? void 0 : where.stage) === void 0 ? "" : ` It was at \u201C${where.stage}\u201D.`;
-    const blame = where === null || where.pageCount === 0 ? " No page had been laid out yet, so the profile\u2019s stylesheet is the cause rather than the note \u2014 check its @page, break and selector rules." : ` It had laid out ${where.pageCount} page${where.pageCount === 1 ? "" : "s"}.`;
-    return new Error(`The paginator (paged.js) failed: ${message}.${stage}${blame}`);
-  }
-  /**
-   * Restart the page counters at each note, when the profile asks for it.
-   *
-   * Runs **after** pagination and before anything reads or prints the result, because the
-   * totals it needs do not exist until the chunker has finished: a note's length in pages is
-   * an output of pagination, not an input to it. The decision of where the restarts go is
-   * pure and lives in `core/page-numbering.ts`; this only carries it into the guest.
-   *
-   * A no-op for `continuous`, and for a single-document run, where there is nothing to
-   * restart — paged.js's own document-wide counters are already the right answer.
-   */
-  async applyNumbering(webview, numbering, pageCount, startPages) {
-    if (numbering !== "per-note") return;
-    const documentStartPages = startPages != null ? startPages : await webview.run(DOCUMENT_START_PAGES_SCRIPT);
-    const stamps = planPerNoteNumbering(documentStartPages, pageCount);
-    if (stamps.length === 0) return;
-    await webview.run(numberingScript(stamps));
-  }
-  async ensurePolyfill(webview) {
-    const ready = await webview.run(`Boolean(window.${READY_FLAG})`);
-    if (ready) return;
-    await webview.run(bootstrapScript(paged_polyfill_default));
-  }
-  async readPageMap(webview) {
-    return await webview.run(PAGE_MAP_SCRIPT);
-  }
-  /**
-   * Log what actually landed on each page, and warn about content wider or taller than the
-   * page box.
-   *
-   * A block the paginator cannot fit is not shrunk, it is moved: pushed whole to the next
-   * page, leaving the one before it blank below whatever preceded it. On screen that is
-   * indistinguishable from "the preview only rendered part of the note", and there is
-   * nothing in the DOM to inspect afterwards that says so. This says so.
-   */
-  /**
-   * The print scale for this export.
-   *
-   * `fitToPage` off prints unscaled: the profile's percentage is a layout zoom, already
-   * applied before pagination (`layoutZoom`), and applying it again here would scale the
-   * whole sheet — margins and furniture included — a second time. On, the guest
-   * measures the worst overflow across the finished pages and this prints at exactly the
-   * scale that brings it inside the page box.
-   *
-   * Measured **after** pagination rather than estimated before it, because "does it fit"
-   * is a fact about the laid-out page and nothing else — the same table fits Letter
-   * landscape and overflows A5 portrait. A measurement that cannot be taken (a guest that
-   * will not answer, a document with no pages) falls back to 1: printing unscaled is the
-   * behaviour every previous version had, and is never worse than printing at a scale
-   * derived from a failed measurement.
-   */
-  async resolveScale(webview, page) {
-    if (page.fitToPage !== true) return 1;
-    try {
-      const measured = await webview.run(fitScaleScript(page.fitAxis, clampPagesWide(page.fitPagesWide)));
-      return clampScale(measured);
-    } catch (error2) {
-      console.debug("[multi-exporter] fit-to-page measurement unavailable; printing unscaled", error2);
-      return 1;
-    }
-  }
-  async reportOverflow(webview) {
-    try {
-      const report = await webview.run(DIAGNOSTIC_SCRIPT);
-      console.debug("[multi-exporter] pagination", report);
-      if (report.oversized.length > 0) {
-        console.warn(
-          "[multi-exporter] %d element(s) do not fit the page box and were moved whole to a later page:",
-          report.oversized.length,
-          report.oversized
-        );
-      }
-    } catch (error2) {
-      console.debug("[multi-exporter] pagination diagnostics unavailable", error2);
-    }
-  }
-  /**
-   * Explicit teardown, wired to both modal close and plugin unload.
-   *
-   * A live webview holds a WebContents; leaving one attached leaks a renderer process and
-   * blocks clean plugin removal. An empty `onunload` is the incumbent's bug, not a style
-   * choice.
-   */
-  dispose() {
-    var _a;
-    this.disposed = true;
-    (_a = this.webview) == null ? void 0 : _a.destroy();
-    this.webview = null;
-    return Promise.resolve();
-  }
-};
 function bootstrapScript(pagedJsSource) {
   return `(() => {
 	document.open();
 	document.write('<!doctype html><html><head><meta charset="utf-8"><style id="mx-chrome" media="screen"></style><style id="mx-math"></style></head><body></body></html>');
 	document.close();
+	${NAVIGATION_GUARD};
 	// Drive paged.js's render queue from a timer instead of the compositor.
 	//
 	// paged.js paginates through a Queue whose run loop calls this.tick.call(window, ...) with
@@ -40174,7 +39878,24 @@ function bootstrapScript(pagedJsSource) {
 	return true;
 })()`;
 }
-function paginateScript(html, css, previewChrome, mathCss) {
+var NAVIGATION_GUARD = `(() => {
+	const block = (event) => {
+		const target = event.target;
+		const link = target && target.closest ? target.closest('a[href], area[href]') : null;
+		if (link || event.type === 'submit') event.preventDefault();
+	};
+	for (const type of ['click', 'auxclick', 'submit']) window.addEventListener(type, block, true);
+	window.open = () => null;
+	return true;
+})()`;
+function stageSourceScript(html, mathCss) {
+  return `(() => {
+	window.__mxStagedHtml = ${JSON.stringify(html)};
+	window.__mxStagedMathCss = ${JSON.stringify(mathCss)};
+	return true;
+})()`;
+}
+function paginateScript(css, previewChrome) {
   return `(async () => {
 	${PIN_TABLE_COLUMN_WIDTHS}
 	${AFTER_PARSED_INSTRUMENT}
@@ -40194,7 +39915,7 @@ function paginateScript(html, css, previewChrome, mathCss) {
 	// one of the sheets handed to the polisher: it holds no @page rules, so the polisher would
 	// gain nothing from parsing a megabyte of base64, and paged.js only ever collects document
 	// styles itself when it is given none \u2014 which never happens here.
-	document.getElementById('mx-math').textContent = ${JSON.stringify(mathCss)};
+	document.getElementById('mx-math').textContent = window.__mxStagedMathCss || '';
 	document.documentElement.style.removeProperty('--mx-preview-scale');
 
 	// Stage markers, for the watchdog to read back if this never returns.
@@ -40208,7 +39929,7 @@ function paginateScript(html, css, previewChrome, mathCss) {
 	document.body.innerHTML = '';
 	const source = document.createElement('div');
 	window.__mxStage = 'building-source';
-	source.innerHTML = ${JSON.stringify(html)};
+	source.innerHTML = window.__mxStagedHtml || '';
 	window.__mxSourceElements = source.querySelectorAll('*').length;
 	window.__mxStage = 'sizing-table-columns';
 	pinTableColumnWidths(source);
@@ -40427,6 +40148,390 @@ var DOCUMENT_START_PAGES_SCRIPT = `(() => {
 	for (let i = 0; i <= max; i++) out.push(starts.has(i) ? starts.get(i) : 0);
 	return out;
 })()`;
+
+// src/shell/pagedjs-backend.ts
+var PAGINATION_POLL_MS = 1e3;
+var PAGINATION_STALL_MS = 9e4;
+var RUNAWAY_PAGE_CEILING = 5e3;
+var MIN_PRINT_SCALE = 0.4;
+function clampScale(value) {
+  if (!Number.isFinite(value) || value <= 0) return 1;
+  return Math.min(2, Math.max(MIN_PRINT_SCALE, value));
+}
+var PagedJsWebviewBackend = class {
+  constructor(host) {
+    this.host = host;
+    this.id = PAGEDJS_BACKEND_ID;
+    this.label = "paged.js (webview)";
+    this.webview = null;
+    this.disposed = false;
+    /** The page config the container was last paginated against, for `printPreview`'s orientation. */
+    this.lastPage = null;
+  }
+  /**
+   * The single container, created once and reused for every note in a bulk export.
+   *
+   * Never N webviews: each one owns a renderer process, and a 200-note folder export that
+   * creates 200 of them will take the machine with it.
+   */
+  container() {
+    var _a;
+    if (this.disposed) throw new Error("Backend disposed.");
+    (_a = this.webview) != null ? _a : this.webview = createPreviewWebview(this.host, PREVIEW_PARTITION);
+    return this.webview;
+  }
+  /**
+   * Throw the guest away so the next call builds a fresh one.
+   *
+   * Distinct from `dispose()`, which retires the backend for good. Destroying the webview
+   * without also dropping the reference leaves `container()` handing back a dead object, and
+   * every later call fails with "The preview webview has been destroyed" — turning one
+   * recoverable failure into a permanently broken modal.
+   */
+  resetGuest() {
+    var _a;
+    (_a = this.webview) == null ? void 0 : _a.destroy();
+    this.webview = null;
+  }
+  /** Keep the container off-screen (never `display: none`) while a bulk export runs. */
+  setOffscreen(offscreen) {
+    var _a;
+    (_a = this.webview) == null ? void 0 : _a.setOffscreen(offscreen);
+  }
+  async paginate(request) {
+    this.lastPage = request.page;
+    return await this.withGuestRecovery("the preview", async () => {
+      const webview = this.container();
+      await this.ensurePolyfill(webview);
+      const map = await this.paginateToTarget(webview, request.html, request.css, request.page, true);
+      await this.applyNumbering(webview, request.page.pageNumbering, map.pageCount);
+      await this.reportOverflow(webview);
+      await webview.run(FIT_PREVIEW_SCRIPT);
+      return map;
+    });
+  }
+  /**
+   * Run something against the guest; if the guest *died*, build a new one and try once.
+   *
+   * A `<webview>`'s guest is a separate renderer process and it can go away underneath a
+   * call in flight — it is destroyed while a script is running, or it crashes outright.
+   * Every later call then rejects with a message about a disposed frame or a destroyed
+   * WebContents: the preview reports a failure a fresh webview would not have had, and stays
+   * broken until the modal is closed and reopened. Rebuilding is cheap — the polyfill is
+   * re-injected on demand — so the transient case heals itself.
+   *
+   * A second failure of the same kind is *not* transient: the content itself is killing the
+   * renderer, and no third attempt will change that.
+   *
+   * What must **not** reach here is an ordinary exception thrown by the injected script.
+   * Electron wraps those in the same `GUEST_VIEW_MANAGER_CALL` framing as a dead guest, and
+   * treating the framing as the signal made every paged.js error look like a crashed process:
+   * a healthy webview was destroyed, the work re-run, the identical error hit again, and the
+   * user told the process had died twice. `isGuestGoneError` matches the death itself now,
+   * never the wrapper.
+   */
+  async withGuestRecovery(subject, action) {
+    try {
+      return await action();
+    } catch (error2) {
+      if (this.disposed || !isGuestGoneError(error2)) throw error2;
+      console.warn("[multi-exporter] the preview webview died during %s; rebuilding it and retrying once.", subject, error2);
+      this.resetGuest();
+      try {
+        return await action();
+      } catch (retryError) {
+        if (!isGuestGoneError(retryError)) throw retryError;
+        throw new Error(
+          `The preview's renderer process died while paginating ${subject}, twice \u2014 a fresh one did not survive either, so the content itself is what is killing it. A very large image or an enormous note is the usual cause; try the export again with that note excluded. (Electron said: ${retryError instanceof Error ? retryError.message : String(retryError)})`
+        );
+      }
+    }
+  }
+  async export(request) {
+    return await this.withGuestRecovery("the export", () => this.exportOnce(request));
+  }
+  /**
+   * Send the already-paginated preview to the OS print dialog, instead of writing a PDF file.
+   *
+   * Reuses the same container `export()` prints — there is no second render path, for the
+   * same reason `export()` never recreates it: the preview is the output. Only callable once
+   * something has actually been paginated into it.
+   */
+  printPreview() {
+    var _a;
+    if (this.webview === null) throw new Error("Nothing has been paginated yet \u2014 refresh the preview first.");
+    this.webview.print({
+      printBackground: true,
+      landscape: ((_a = this.lastPage) == null ? void 0 : _a.orientation) === "landscape",
+      margins: { marginType: "none" }
+    });
+  }
+  async exportOnce(request) {
+    var _a, _b, _c;
+    const webview = this.container();
+    const cancelled = () => {
+      var _a2;
+      return ((_a2 = request.isCancelled) == null ? void 0 : _a2.call(request)) === true;
+    };
+    if (cancelled()) throw new ExportCancelled();
+    await this.ensurePolyfill(webview);
+    const html = wrapDocumentSections(request.documents);
+    (_a = request.onProgress) == null ? void 0 : _a.call(request, 0.1, "Paginating");
+    const map = await this.paginateToTarget(
+      webview,
+      html,
+      request.css,
+      request.profile.page,
+      false,
+      request.isCancelled
+    );
+    if (cancelled()) throw new ExportCancelled();
+    const documentStartPages = await webview.run(DOCUMENT_START_PAGES_SCRIPT);
+    await this.applyNumbering(webview, request.profile.page.pageNumbering, map.pageCount, documentStartPages);
+    if (cancelled()) throw new ExportCancelled();
+    (_b = request.onProgress) == null ? void 0 : _b.call(request, 0.7, "Printing");
+    const scale2 = await this.resolveScale(webview, request.profile.page);
+    const pdf = await webview.printToPdf({
+      printBackground: true,
+      // The furniture is already elements in the paginated DOM, so Chromium is asked
+      // to print exactly what is on screen: CSS page size, zero margins, no header or
+      // footer template. Its template API could not express this furniture anyway.
+      preferCSSPageSize: true,
+      margins: { marginType: "none" },
+      landscape: request.profile.page.orientation === "landscape",
+      scale: scale2
+    });
+    if (cancelled()) throw new ExportCancelled();
+    (_c = request.onProgress) == null ? void 0 : _c.call(request, 0.85, "Building outline");
+    return { pdf, pageCount: map.pageCount, headings: map.headings, documentStartPages };
+  }
+  /**
+   * Paginate, and keep paginating until the document fits the page target.
+   *
+   * With no target — the ordinary case, and every case before this existed — it is one
+   * pagination and one page map, exactly as it was. With one, it is a bounded search: the
+   * page count is a fact about the laid-out document and cannot be predicted from the
+   * source, so the only way to hit a number of pages is to lay it out, count, lay it out
+   * smaller, and count again. `core/fit-pages.ts` owns the arithmetic and the bounds; this
+   * owns the guest.
+   *
+   * The preview runs the identical loop, because the preview is the output. A preview that
+   * skipped it would show the eleven pages the export is about to turn into eight.
+   *
+   * A target that cannot be met inside the scale floor is reported to the console and the
+   * export finishes at the floor: a readable document of the wrong length beats an
+   * unreadable one of the right length, and failing the export outright over a page count
+   * would be worse than either.
+   */
+  async paginateToTarget(webview, html, css, page, previewChrome, isCancelled) {
+    const mathCss = await mathJaxCss(html);
+    await webview.run(stageSourceScript(html, mathCss));
+    const layOut = async (scale3) => {
+      await this.runPagination(webview, paginateScript(css + contentScaleCss(scale3), previewChrome), isCancelled);
+      return await this.readPageMap(webview);
+    };
+    let scale2 = layoutZoom(page);
+    let map = await layOut(scale2);
+    const target = page.fitToPage === true ? clampPagesTall(page.fitPagesTall) : 0;
+    if (target === 0) return map;
+    for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt++) {
+      const next = nextContentScale(scale2, map.pageCount, target);
+      if (next === null) break;
+      scale2 = next;
+      map = await layOut(scale2);
+    }
+    if (map.pageCount > target) {
+      console.warn(
+        "[multi-exporter] fit to %d page(s) was not reached: %d pages at content scale %s. Something in the document will not lay out any smaller.",
+        target,
+        map.pageCount,
+        scale2
+      );
+    }
+    return map;
+  }
+  /**
+   * Paginate, watching it.
+   *
+   * Pagination is one `executeJavaScript` call that can take a while and, when something
+   * goes wrong inside the paginator, never returns at all. Awaiting it bare — which is what
+   * this used to do — makes that failure invisible and inescapable: no error, no timeout,
+   * and the export modal's Cancel button does nothing, because `isCancelled` is only ever
+   * read *between* stages. A merged export that stops at "Paginating" then stays there
+   * forever is that gap, not a mystery.
+   *
+   * So the call is raced against a poll of the guest's own page count, which is the one
+   * number that says what the paginator is actually doing:
+   *
+   * - **climbing past any plausible length** — the paginator is generating pages it will
+   *   never stop generating, usually because a break rule keeps pushing the same content
+   *   forward. Named as runaway rather than reported as a timeout.
+   * - **not moving for a long time** — stuck laying out a single page.
+   * - **not answering the poll at all** — the guest is locked synchronously, which the stall
+   *   branch catches too, since the count cannot change either.
+   *
+   * Any of the three destroys the webview. That is deliberate: the runaway work is happening
+   * in another process, and letting go of the promise would leave it burning a core until
+   * Obsidian quits. `withGuestRecovery` builds a fresh one on the next attempt.
+   */
+  async runPagination(webview, script, isCancelled) {
+    let settled = false;
+    const run2 = webview.run(script).then(() => {
+      settled = true;
+    }).catch((error2) => {
+      settled = true;
+      throw error2;
+    });
+    run2.catch(() => void 0);
+    const abort = async (message) => {
+      const where = await Promise.race([
+        webview.run(STALL_SNAPSHOT_SCRIPT).catch(() => null),
+        new Promise((resolve) => window.setTimeout(() => resolve(null), STALL_SNAPSHOT_TIMEOUT_MS))
+      ]);
+      console.error("[multi-exporter] pagination gave up; last known state:", where);
+      this.resetGuest();
+      throw new Error(`${message}${describeStall(where)}`);
+    };
+    let pages = 0;
+    let lastChange = Date.now();
+    while (!settled) {
+      await new Promise((resolve) => window.setTimeout(resolve, PAGINATION_POLL_MS));
+      if (settled) break;
+      if ((isCancelled == null ? void 0 : isCancelled()) === true) {
+        this.resetGuest();
+        throw new ExportCancelled();
+      }
+      const observed = await webview.run(PAGE_COUNT_SCRIPT).catch(() => pages);
+      if (observed !== pages) {
+        pages = observed;
+        lastChange = Date.now();
+      }
+      if (pages > RUNAWAY_PAGE_CEILING) {
+        await abort(
+          `Pagination ran away: ${pages} pages and still going, which is past anything a real document produces. A break rule is almost certainly pushing the same content forward forever \u2014 try turning off \u201CKeep headings with their text\u201D in the profile\u2019s Page settings, or removing its break-before / break-after rules.`
+        );
+      }
+      if (Date.now() - lastChange > PAGINATION_STALL_MS) {
+        await abort(
+          `Pagination stopped making progress after ${pages} page${pages === 1 ? "" : "s"} and was given up on after ${Math.round(PAGINATION_STALL_MS / 1e3)}s. The paginator is stuck on a single page \u2014 usually one element it cannot fit and cannot break. Check the developer console for a paged.js error.`
+        );
+      }
+    }
+    try {
+      await run2;
+    } catch (error2) {
+      throw await this.describePaginationFailure(webview, error2);
+    }
+  }
+  /**
+   * Say that the *paginator* threw, and where it was when it did.
+   *
+   * paged.js's errors are written for someone reading its source: csstree's `item doesn't
+   * belong to list`, thrown out of the polisher by a stylesheet whose selector list trips two
+   * rule handlers at once, is a true sentence about a linked list and tells the user nothing
+   * about their profile. The stage marker is what turns it into a location — a throw at
+   * `preview-called` with no pages is the stylesheet, one at `laying-out-page` is the content.
+   */
+  async describePaginationFailure(webview, error2) {
+    if (this.disposed || isGuestGoneError(error2)) return error2 instanceof Error ? error2 : new Error(String(error2));
+    const message = error2 instanceof Error ? error2.message : String(error2);
+    const where = await webview.run(STALL_SNAPSHOT_SCRIPT).catch(() => null);
+    console.error("[multi-exporter] paged.js threw during pagination; last known state:", where, error2);
+    const stage = (where == null ? void 0 : where.stage) === null || (where == null ? void 0 : where.stage) === void 0 ? "" : ` It was at \u201C${where.stage}\u201D.`;
+    const blame = where === null || where.pageCount === 0 ? " No page had been laid out yet, so the profile\u2019s stylesheet is the cause rather than the note \u2014 check its @page, break and selector rules." : ` It had laid out ${where.pageCount} page${where.pageCount === 1 ? "" : "s"}.`;
+    return new Error(`The paginator (paged.js) failed: ${message}.${stage}${blame}`);
+  }
+  /**
+   * Restart the page counters at each note, when the profile asks for it.
+   *
+   * Runs **after** pagination and before anything reads or prints the result, because the
+   * totals it needs do not exist until the chunker has finished: a note's length in pages is
+   * an output of pagination, not an input to it. The decision of where the restarts go is
+   * pure and lives in `core/page-numbering.ts`; this only carries it into the guest.
+   *
+   * A no-op for `continuous`, and for a single-document run, where there is nothing to
+   * restart — paged.js's own document-wide counters are already the right answer.
+   */
+  async applyNumbering(webview, numbering, pageCount, startPages) {
+    if (numbering !== "per-note") return;
+    const documentStartPages = startPages != null ? startPages : await webview.run(DOCUMENT_START_PAGES_SCRIPT);
+    const stamps = planPerNoteNumbering(documentStartPages, pageCount);
+    if (stamps.length === 0) return;
+    await webview.run(numberingScript(stamps));
+  }
+  async ensurePolyfill(webview) {
+    const ready = await webview.run(`Boolean(window.${READY_FLAG})`);
+    if (ready) return;
+    await webview.run(bootstrapScript(paged_polyfill_default));
+  }
+  async readPageMap(webview) {
+    return await webview.run(PAGE_MAP_SCRIPT);
+  }
+  /**
+   * Log what actually landed on each page, and warn about content wider or taller than the
+   * page box.
+   *
+   * A block the paginator cannot fit is not shrunk, it is moved: pushed whole to the next
+   * page, leaving the one before it blank below whatever preceded it. On screen that is
+   * indistinguishable from "the preview only rendered part of the note", and there is
+   * nothing in the DOM to inspect afterwards that says so. This says so.
+   */
+  /**
+   * The print scale for this export.
+   *
+   * `fitToPage` off prints unscaled: the profile's percentage is a layout zoom, already
+   * applied before pagination (`layoutZoom`), and applying it again here would scale the
+   * whole sheet — margins and furniture included — a second time. On, the guest
+   * measures the worst overflow across the finished pages and this prints at exactly the
+   * scale that brings it inside the page box.
+   *
+   * Measured **after** pagination rather than estimated before it, because "does it fit"
+   * is a fact about the laid-out page and nothing else — the same table fits Letter
+   * landscape and overflows A5 portrait. A measurement that cannot be taken (a guest that
+   * will not answer, a document with no pages) falls back to 1: printing unscaled is the
+   * behaviour every previous version had, and is never worse than printing at a scale
+   * derived from a failed measurement.
+   */
+  async resolveScale(webview, page) {
+    if (page.fitToPage !== true) return 1;
+    try {
+      const measured = await webview.run(fitScaleScript(page.fitAxis, clampPagesWide(page.fitPagesWide)));
+      return clampScale(measured);
+    } catch (error2) {
+      console.debug("[multi-exporter] fit-to-page measurement unavailable; printing unscaled", error2);
+      return 1;
+    }
+  }
+  async reportOverflow(webview) {
+    try {
+      const report = await webview.run(DIAGNOSTIC_SCRIPT);
+      console.debug("[multi-exporter] pagination", report);
+      if (report.oversized.length > 0) {
+        console.warn(
+          "[multi-exporter] %d element(s) do not fit the page box and were moved whole to a later page:",
+          report.oversized.length,
+          report.oversized
+        );
+      }
+    } catch (error2) {
+      console.debug("[multi-exporter] pagination diagnostics unavailable", error2);
+    }
+  }
+  /**
+   * Explicit teardown, wired to both modal close and plugin unload.
+   *
+   * A live webview holds a WebContents; leaving one attached leaks a renderer process and
+   * blocks clean plugin removal. An empty `onunload` is the incumbent's bug, not a style
+   * choice.
+   */
+  dispose() {
+    var _a;
+    this.disposed = true;
+    (_a = this.webview) == null ? void 0 : _a.destroy();
+    this.webview = null;
+    return Promise.resolve();
+  }
+};
 function describeStall(snapshot) {
   if (snapshot === null) {
     return " The paginator did not answer a diagnostic query either, which means it is locked solid rather than merely slow.";
@@ -56420,17 +56525,23 @@ var ObsidianDocumentRenderer = class {
     const container = this.host.createDiv({ cls: RENDER_HOST_CLASS });
     const component = new import_obsidian3.Component();
     component.load();
-    const frontmatter = (_a = this.app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter;
     let outline = null;
-    if (isExcalidrawNote(file.path, frontmatter)) {
-      await renderExcalidrawBoard(this.app, file, container, component, /* @__PURE__ */ new Set([sourcePath]));
-    } else {
-      const markdown = await this.app.vault.cachedRead(file);
-      outline = prepareOutlinerExport(this.app, sourcePath, markdown);
-      await import_obsidian3.MarkdownRenderer.render(this.app, (_b = outline == null ? void 0 : outline.markdown) != null ? _b : markdown, container, sourcePath, component);
+    const frontmatter = (_a = this.app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter;
+    try {
+      if (isExcalidrawNote(file.path, frontmatter)) {
+        await renderExcalidrawBoard(this.app, file, container, component, /* @__PURE__ */ new Set([sourcePath]));
+      } else {
+        const markdown = await this.app.vault.cachedRead(file);
+        outline = prepareOutlinerExport(this.app, sourcePath, markdown);
+        await import_obsidian3.MarkdownRenderer.render(this.app, (_b = outline == null ? void 0 : outline.markdown) != null ? _b : markdown, container, sourcePath, component);
+      }
+      await waitForDomStability(container);
+      if (outline !== null) decorateOutline(outline, container, sourcePath);
+    } catch (error2) {
+      component.unload();
+      container.detach();
+      throw error2;
     }
-    await waitForDomStability(container);
-    if (outline !== null) decorateOutline(outline, container, sourcePath);
     const cssClasses = normalizeCssClasses((_c = frontmatter == null ? void 0 : frontmatter["cssclasses"]) != null ? _c : frontmatter == null ? void 0 : frontmatter["cssclass"]);
     const note = {
       sourcePath,
@@ -56466,20 +56577,25 @@ function normalizeCssClasses(value) {
 
 // src/shell/squeezer.ts
 var import_node_child_process = require("node:child_process");
-var PDFS_BINARY = "pdfs";
 var COMPRESS_TIMEOUT_MS = 18e4;
+var DETECT_TIMEOUT_MS = 1e4;
 var PdfSqueezerCompressor = class {
-  constructor() {
-    this.installed = null;
+  constructor(binaryPath) {
+    this.binaryPath = binaryPath;
+    /** The path last confirmed to run. Never a negative result. */
+    this.confirmedPath = null;
   }
   async isInstalled() {
-    var _a;
-    (_a = this.installed) != null ? _a : this.installed = await run(PDFS_BINARY, ["--help"], 1e4);
-    return this.installed;
+    const path = this.binaryPath();
+    if (path === "") return false;
+    if (this.confirmedPath === path) return true;
+    const ok = await run(path, ["--help"], DETECT_TIMEOUT_MS);
+    if (ok) this.confirmedPath = path;
+    return ok;
   }
   compress(filePath, profilePath) {
     const args = profilePath === void 0 || profilePath === "" ? [filePath] : [filePath, "--profile", profilePath];
-    return run(PDFS_BINARY, args, COMPRESS_TIMEOUT_MS);
+    return run(this.binaryPath(), args, COMPRESS_TIMEOUT_MS);
   }
 };
 function run(command, args, timeoutMs) {
@@ -56766,7 +56882,7 @@ var ExportService = class {
     this.persist = persist;
     this.writer = new NodeFileWriter();
     this.outline = new PdfLibOutlineInjector();
-    this.compressor = new PdfSqueezerCompressor();
+    this.compressor = new PdfSqueezerCompressor(() => this.getSettings().pdfsPath);
     this.transforms = new DomTransforms();
   }
   /**
@@ -56877,7 +56993,10 @@ var ExportService = class {
 };
 function announceOutcome(outcome) {
   if (outcome.cancelled) {
-    new import_obsidian5.Notice("Export cancelled.");
+    const kept = outcome.written.length;
+    new import_obsidian5.Notice(
+      kept === 0 ? "Export cancelled." : `Export cancelled. Kept the ${kept} file${kept === 1 ? "" : "s"} already written.`
+    );
     return;
   }
   const errors = outcome.report.errors.length;
@@ -56956,6 +57075,30 @@ function trimTrailingSlash(dir) {
   return dir.length > 1 && dir.endsWith("/") ? dir.slice(0, -1) : dir;
 }
 
+// src/core/run-guard.ts
+var RunGuard = class {
+  constructor() {
+    this.active = false;
+  }
+  /** Whether a run is in progress, dialog included. */
+  get running() {
+    return this.active;
+  }
+  /**
+   * Run `task` unless a run is already in progress, in which case nothing is invoked and
+   * `undefined` comes back. The guard is released however the task ends.
+   */
+  async run(task) {
+    if (this.active) return void 0;
+    this.active = true;
+    try {
+      return await task();
+    } finally {
+      this.active = false;
+    }
+  }
+};
+
 // src/shell/export-modal.ts
 var ExportModal = class extends import_obsidian6.Modal {
   constructor(app, file, settings, service) {
@@ -56966,7 +57109,8 @@ var ExportModal = class extends import_obsidian6.Modal {
     this.service = service;
     this.backend = null;
     this.status = null;
-    this.exporting = false;
+    /** Held from the click, through the folder dialog, to the end of the export. */
+    this.exportGuard = new RunGuard();
     /**
      * Per-export orientation, overriding the profile's own for this run only.
      *
@@ -57201,7 +57345,7 @@ var ExportModal = class extends import_obsidian6.Modal {
   }
   async paginateOnce() {
     const backend = this.backend;
-    if (backend === null || this.exporting) return;
+    if (backend === null || this.exportGuard.running) return;
     this.setStatus("Rendering\u2026");
     try {
       const profile = this.effectiveProfile();
@@ -57219,21 +57363,32 @@ var ExportModal = class extends import_obsidian6.Modal {
       );
     } catch (error2) {
       console.error("[multi-exporter] preview failed", error2);
-      this.setStatus(`Preview failed: ${describeError(error2)}`);
+      this.setStatus(`Preview failed: ${describeError2(error2)}`);
     }
   }
+  /**
+   * Export the note through the preview's own backend.
+   *
+   * The guard is taken before the folder dialog opens, so a second click while the dialog is
+   * up does nothing. When the export started but the modal stays open — it failed, was
+   * cancelled or wrote nothing — the preview is paginated again: printing re-lays the
+   * container out for the PDF, and leaving it that way would show a preview that is no longer
+   * what the next export would print.
+   */
   async export() {
+    const ended = await this.exportGuard.run(() => this.exportOnce());
+    if (ended === "restore-preview") void this.repaginate();
+  }
+  async exportOnce() {
     var _a, _b;
-    if (this.exporting) return;
     let outputDir;
     try {
       outputDir = await showDirectoryDialog("Export to folder", this.settings.lastExportDir);
     } catch (error2) {
       this.fail(error2);
-      return;
+      return "untouched";
     }
-    if (outputDir === null) return;
-    this.exporting = true;
+    if (outputDir === null) return "untouched";
     this.setStatus("Exporting\u2026");
     try {
       await this.paginating;
@@ -57260,18 +57415,24 @@ var ExportModal = class extends import_obsidian6.Modal {
       this.settings.lastExportDir = outputDir;
       void this.service.saveSettings();
       const written = outcome.written[0];
-      this.setStatus(written != null ? written : "Nothing written.");
-      if (written !== void 0 && !outcome.cancelled) this.close();
+      if (written !== void 0 && !outcome.cancelled && outcome.report.errors.length === 0) {
+        this.close();
+        return "closed";
+      }
+      const firstError = outcome.report.errors[0];
+      this.setStatus(
+        outcome.cancelled ? "Export cancelled." : firstError !== void 0 ? `Export failed: ${firstError.message}` : written != null ? written : "Nothing written."
+      );
+      return "restore-preview";
     } catch (error2) {
       this.fail(error2);
-    } finally {
-      this.exporting = false;
+      return "restore-preview";
     }
   }
   fail(error2) {
     console.error("[multi-exporter] export failed", error2);
-    new import_obsidian6.Notice(`Export failed: ${describeError(error2)}`);
-    this.setStatus(`Export failed: ${describeError(error2)}`);
+    new import_obsidian6.Notice(`Export failed: ${describeError2(error2)}`);
+    this.setStatus(`Export failed: ${describeError2(error2)}`);
   }
   setStatus(text) {
     if (this.status !== null) this.status.setText(text);
@@ -57295,7 +57456,7 @@ function addOpenAfterExportToggle(containerEl, settings, service) {
     })
   );
 }
-function describeError(error2) {
+function describeError2(error2) {
   return error2 instanceof Error ? error2.message : String(error2);
 }
 function isAnnotationOverride(value) {
@@ -57321,7 +57482,8 @@ var FolderExportModal = class extends import_obsidian7.Modal {
     this.mode = "separate";
     this.useFolderDefaults = true;
     this.cancelled = false;
-    this.running = false;
+    /** Held from the Export click, through the dialog, to the end of the export. */
+    this.guard = new RunGuard();
     this.progressEl = null;
     this.profile = (_a = settings.profiles.find((profile) => profile.id === settings.defaultProfileId)) != null ? _a : settings.profiles[0];
   }
@@ -57368,7 +57530,7 @@ var FolderExportModal = class extends import_obsidian7.Modal {
     this.progressEl.setText("Ready.");
     new import_obsidian7.Setting(contentEl.createDiv({ cls: "mx-export-actions" })).addButton(
       (button) => button.setButtonText("Cancel").onClick(() => {
-        if (!this.running) {
+        if (!this.guard.running) {
           this.close();
           return;
         }
@@ -57394,16 +57556,22 @@ var FolderExportModal = class extends import_obsidian7.Modal {
     walk(this.folder);
     return paths;
   }
+  /**
+   * The guard is taken before the save/folder dialog opens: a second click while that dialog
+   * is up must not open a second one and start a second export over the same output.
+   */
   async export(paths) {
-    if (this.running || paths.length === 0) {
-      if (paths.length === 0) new import_obsidian7.Notice("That folder contains no Markdown notes.");
+    if (paths.length === 0) {
+      new import_obsidian7.Notice("That folder contains no Markdown notes.");
       return;
     }
-    const plan = this.mode === "merged" ? await this.buildMergedPlan(paths) : await this.buildSeparatePlan(paths);
-    if (plan === null) return;
-    this.running = true;
+    await this.guard.run(() => this.exportOnce(paths));
+  }
+  async exportOnce(paths) {
     this.cancelled = false;
     try {
+      const plan = this.mode === "merged" ? await this.buildMergedPlan(paths) : await this.buildSeparatePlan(paths);
+      if (plan === null) return;
       const outcome = await this.service.run({
         plan,
         profileFallback: this.profile,
@@ -57416,10 +57584,8 @@ var FolderExportModal = class extends import_obsidian7.Modal {
       announceOutcome(outcome);
       void maybeOpenExport(outcome, this.settings);
     } catch (error2) {
-      new import_obsidian7.Notice(`Export failed: ${describeError(error2)}`);
-      this.log(`Failed: ${describeError(error2)}`);
-    } finally {
-      this.running = false;
+      new import_obsidian7.Notice(`Export failed: ${describeError2(error2)}`);
+      this.log(`Failed: ${describeError2(error2)}`);
     }
   }
   async buildSeparatePlan(paths) {
@@ -57500,6 +57666,28 @@ function confirm(app, options) {
   return new Promise((resolve) => {
     new ConfirmModal(app, options, resolve).open();
   });
+}
+
+// src/shell/stylesheet-input.ts
+var STYLESHEET_COMMIT_DELAY_MS = 500;
+function bindStylesheetInput(textarea, commit, delayMs = STYLESHEET_COMMIT_DELAY_MS) {
+  let timer = null;
+  let committed = textarea.value;
+  const flush = () => {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    if (textarea.value === committed) return;
+    committed = textarea.value;
+    commit(committed);
+  };
+  textarea.addEventListener("input", () => {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = window.setTimeout(flush, delayMs);
+  });
+  textarea.addEventListener("change", flush);
+  return flush;
 }
 
 // src/settings-tab.ts
@@ -57854,8 +58042,8 @@ var MultiExporterSettingTab = class extends import_obsidian9.PluginSettingTab {
     new import_obsidian9.Setting(editor).setName("Stylesheet").setDesc("The primary styling surface. @page rules are generated from the settings above and placed before this.").setClass("mx-stylesheet-setting");
     const textarea = editor.createEl("textarea", { cls: "mx-stylesheet-input" });
     textarea.value = profile.stylesheet;
-    textarea.addEventListener("change", () => {
-      profile.stylesheet = textarea.value;
+    bindStylesheetInput(textarea, (value) => {
+      profile.stylesheet = value;
       void this.save();
     });
     new import_obsidian9.Setting(editor).addButton(
@@ -57905,6 +58093,14 @@ var MultiExporterSettingTab = class extends import_obsidian9.PluginSettingTab {
     ).addToggle(
       (toggle) => toggle.setValue(this.settings.openPdfAfterExport).onChange(async (value) => {
         this.settings.openPdfAfterExport = value;
+        await this.save();
+      })
+    );
+    new import_obsidian9.Setting(containerEl).setName("PDF Squeezer command").setDesc(
+      'Full path to the pdfs command, used by profiles with "Run PDF Squeezer" on. Obsidian started from the Dock does not search /usr/local/bin, so a bare "pdfs" is usually not found.'
+    ).addText(
+      (text) => text.setPlaceholder(DEFAULT_PDFS_PATH).setValue(this.settings.pdfsPath).onChange(async (value) => {
+        this.settings.pdfsPath = value.trim() === "" ? DEFAULT_PDFS_PATH : value.trim();
         await this.save();
       })
     );

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	createDefaultProfiles,
 	createDefaultSettings,
+	DEFAULT_PDFS_PATH,
 	makeProfileId,
 	migrateAddExcalidrawProfile,
 	migrateCrashingIndentRule,
@@ -333,5 +334,20 @@ describe('the shipped Manuscript profile', () => {
 
 	it('seeds the running-head string from the note title, so an h2-only note is not headerless', () => {
 		expect(manuscript.stylesheet).toContain('.mx-doc-title { string-set: doctitle content(text), chapter content(text); }');
+	});
+});
+
+/** Update008: the PDF Squeezer command is a setting, defaulting to the installer's location. */
+describe('pdfsPath setting', () => {
+	it('defaults to /usr/local/bin/pdfs', () => {
+		expect(createDefaultSettings().pdfsPath).toBe(DEFAULT_PDFS_PATH);
+		expect(DEFAULT_PDFS_PATH).toBe('/usr/local/bin/pdfs');
+	});
+
+	it('is filled in for settings saved before it existed, and kept when set', () => {
+		expect(normalizeSettings({ settingsVersion: SETTINGS_VERSION }).pdfsPath).toBe(DEFAULT_PDFS_PATH);
+		expect(normalizeSettings({ pdfsPath: '  /opt/homebrew/bin/pdfs ' }).pdfsPath).toBe('/opt/homebrew/bin/pdfs');
+		expect(normalizeSettings({ pdfsPath: '' }).pdfsPath).toBe(DEFAULT_PDFS_PATH);
+		expect(normalizeSettings({ pdfsPath: 42 }).pdfsPath).toBe(DEFAULT_PDFS_PATH);
 	});
 });

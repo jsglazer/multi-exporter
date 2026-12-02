@@ -4,6 +4,7 @@ import { showDirectoryDialog, showPdfSaveDialog } from '../adapter/obsidian-inte
 import { isExportableNote, planMergedExport, planSeparateExport } from '../core/export-plan';
 import type { ExportPlan } from '../core/export-plan';
 import { sanitizeFileName } from '../core/paths';
+import { RunGuard } from '../core/run-guard';
 import type { BulkExportMode, PluginSettings, Profile } from '../core/types';
 import { announceOutcome, ExportService, maybeOpenExport } from './export-service';
 import { addOpenAfterExportToggle, describeError } from './export-modal';
@@ -28,7 +29,8 @@ export class FolderExportModal extends Modal {
 	private profile: Profile;
 	private useFolderDefaults = true;
 	private cancelled = false;
-	private running = false;
+	/** Held from the Export click, through the dialog, to the end of the export. */
+	private readonly guard = new RunGuard();
 	private progressEl: HTMLElement | null = null;
 
 	constructor(
@@ -100,7 +102,7 @@ export class FolderExportModal extends Modal {
 		new Setting(contentEl.createDiv({ cls: 'mx-export-actions' }))
 			.addButton((button) =>
 				button.setButtonText('Cancel').onClick(() => {
-					if (!this.running) {
+					if (!this.guard.running) {
 						this.close();
 						return;
 					}
@@ -137,21 +139,27 @@ export class FolderExportModal extends Modal {
 		return paths;
 	}
 
+	/**
+	 * The guard is taken before the save/folder dialog opens: a second click while that dialog
+	 * is up must not open a second one and start a second export over the same output.
+	 */
 	private async export(paths: readonly string[]): Promise<void> {
-		if (this.running || paths.length === 0) {
-			if (paths.length === 0) new Notice('That folder contains no Markdown notes.');
+		if (paths.length === 0) {
+			new Notice('That folder contains no Markdown notes.');
 			return;
 		}
+		await this.guard.run(() => this.exportOnce(paths));
+	}
 
-		const plan =
-			this.mode === 'merged'
-				? await this.buildMergedPlan(paths)
-				: await this.buildSeparatePlan(paths);
-		if (plan === null) return;
-
-		this.running = true;
+	private async exportOnce(paths: readonly string[]): Promise<void> {
 		this.cancelled = false;
 		try {
+			const plan =
+				this.mode === 'merged'
+					? await this.buildMergedPlan(paths)
+					: await this.buildSeparatePlan(paths);
+			if (plan === null) return;
+
 			const outcome = await this.service.run({
 				plan,
 				profileFallback: this.profile,
@@ -166,8 +174,6 @@ export class FolderExportModal extends Modal {
 		} catch (error) {
 			new Notice(`Export failed: ${describeError(error)}`);
 			this.log(`Failed: ${describeError(error)}`);
-		} finally {
-			this.running = false;
 		}
 	}
 

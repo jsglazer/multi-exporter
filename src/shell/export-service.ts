@@ -39,7 +39,7 @@ export interface ExportRunOptions {
 export class ExportService {
 	private readonly writer = new NodeFileWriter();
 	private readonly outline = new PdfLibOutlineInjector();
-	private readonly compressor = new PdfSqueezerCompressor();
+	private readonly compressor = new PdfSqueezerCompressor(() => this.getSettings().pdfsPath);
 	private readonly transforms = new DomTransforms();
 
 	constructor(
@@ -179,7 +179,12 @@ export class ExportService {
 /** Surface a finished export: one Notice, with the report's own counts. */
 export function announceOutcome(outcome: PipelineOutcome): void {
 	if (outcome.cancelled) {
-		new Notice('Export cancelled.');
+		const kept = outcome.written.length;
+		new Notice(
+			kept === 0
+				? 'Export cancelled.'
+				: `Export cancelled. Kept the ${kept} file${kept === 1 ? '' : 's'} already written.`,
+		);
 		return;
 	}
 	const errors = outcome.report.errors.length;
