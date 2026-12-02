@@ -60,7 +60,7 @@ One paginated DOM feeds both the preview and the PDF writer. That property is st
 ## Features
 
 - **Export profiles — data, not code.** A profile is `{ name, stylesheet, backend, page, flags }`. There is no fixed set: create, duplicate, rename and delete them freely. `Article`, `Dataview` and `Manuscript` ship as *starting examples*, not as an enum the code branches on. Every behavioural difference reads a flag, so a profile you create is indistinguishable from one that shipped. Destructive changes ask first: deleting a profile names the folder defaults that go with it and the profile that inherits the default role, and **Restore example profiles** overwrites the shipped ids — so an example edited into a corner can actually be repaired — after naming exactly what it will replace. Profiles you created yourself are never candidates.
-- **Live preview that is the export.** Change the profile, the stylesheet, a margin or a running head and the preview re-paginates in place. Pagination is serialised, so switching profiles faster than a document paginates queues the work instead of racing it.
+- **Live preview that is the export.** Change the profile, the stylesheet, a margin or a running head and the preview re-paginates in place. Pagination is serialised, so switching profiles faster than a document paginates queues the work instead of racing it. If an export fails or is cancelled, the preview goes back to showing the preview. The preview runs sandboxed in a throwaway session, and clicking a link in it does nothing. Links still work in the PDF.
 - **Name the output.** A single-note export takes any file name in the modal, defaulting to the note's own. It is treated as a file name and not a path: sanitised to one segment, interior dots preserved, `.pdf` added exactly once.
 - **Print, or save a PDF.** The export modal's **Print…** button sends the live preview straight to the OS print dialog — the same already-paginated container a save would print, not a second render pass — as an alternative to writing a file at all.
 - **Open PDF after export.** On by default: opens the one output file with your system's default viewer once a single-note or merged export finishes. Left alone for a separate bulk export, which can write many files at once. The switch is in Settings → Multi Exporter and on both export dialogs. It is one remembered setting, so flipping it in a dialog changes it everywhere.
@@ -68,12 +68,13 @@ One paginated DOM feeds both the preview and the PDF writer. That property is st
 - **Tables get a visible default border.** No Obsidian theme CSS reaches the export, so a table with none of its own styling would otherwise print with no borders at all; the base stylesheet gives every table `border-collapse: collapse` and a `1px solid` border, and any profile's own stylesheet still wins.
 - **`cssclasses` respected.** A note's own `cssclasses` frontmatter — a single class, a list, or several space-separated in one string — is carried onto its exported `.mx-document` wrapper, exactly the way Obsidian's own reading view puts it on `.markdown-preview-view`, so a profile stylesheet can target just that note.
 - **Bulk folder export**, recursive, markdown-only, ordered alphabetically by folder hierarchy then file name — case-insensitively, matching Obsidian's own file explorer:
-  - **Separate** — one PDF per note, reproducing the source hierarchy on disk.
+  - **Separate** — one PDF per note, reproducing the source hierarchy on disk. Each PDF is written as soon as its note is done. A note that fails is listed as an error in the export report and the rest still export, and cancelling keeps every file already written.
   - **Merged** — a single PDF with a combined outline and running heads that carry across note boundaries. **Each note starts on its own page**, and **page numbering restarts at each note by default** — `1 of 6`, then `1 of 12` — and a Page setting switches it to one continuous 1…N count instead. The whole merge is still paginated in a single pass, which is what keeps the preview identical to the output; only the counters are re-based.
+- **Never overwrites.** If a file already exists at the destination, the export is written beside it as `Name 2.pdf`, `Name 3.pdf`, … and the report says so. Files are created exclusively, so a file that appears between the check and the write is skipped too, never replaced.
 - **PDF bookmarks** built from paged.js's page map, nested by heading level.
 - **Citations and bibliography** via [`zotero-manager`](https://github.com/jsglazer/zotero-manager)'s public API. This plugin implements no citation formatting of its own.
-- **Image inlining** — remote and vault images become data URIs before pagination, so an export is reproducible and works offline.
-- **PDF Squeezer** — runs the `pdfs` CLI on the finished file when it is installed. Absence is not an error.
+- **Image inlining** — remote and vault images become data URIs before pagination, so an export is reproducible and works offline. Images are fetched four at a time, and any image over 25 MB becomes a placeholder (marked `.mx-image-failed`) rather than being inlined.
+- **PDF Squeezer** — runs the `pdfs` CLI on each finished file when it is installed, with the squeezer settings of the profile that produced that file. Absence is not an error. The command's location is the **PDF Squeezer command** setting (default `/usr/local/bin/pdfs`), because Obsidian started from the Dock does not search `/usr/local/bin`. Installing it or fixing the path takes effect on the next export, without a restart.
 - **`md-annotation` annotations** — read from that plugin's public API, not from the rendered page, so the export never depends on what its sidebar happened to be showing. Highlights are drawn in the category's own colour; a comment prints either as a numbered endnote or as a card in the page margin, decided by the profile or by the export modal and never by another plugin's visibility toggles. Whatever that plugin drew into the rendered page is taken back out first — including the class it paints onto elements it does not own, such as a highlighted equation, which is unmarked in place rather than unwrapped. Each annotation is located in the rendered note by its stored quote and context, and one that can no longer be found is **reported in the export report**, not silently dropped.
 - **[`virtual-outliner`](https://github.com/jsglazer/virtual-outliner) outlines.** An outlined note prints as it reads on screen: numbered (`1.0`, `1.1`, `I.B.3` …), indented and in each level's font, colour and spacing, instead of with its raw `@`/`@@` lines. The export follows the note's current outline view (outline only, body only, or both) and its folds. Comment lines and editing aids (fold arrows, ¶ marks) never print. The outliner does this through its public API (v1.0.40 or later), and its styles are written inline because no plugin stylesheet reaches the export. Without the outliner, or for a note with no outline, nothing changes.
 - **Per-export overrides.** The single-note modal can change **orientation**, **fit to page**, **zoom**, and **where annotations go** for one run without touching the profile — every one of them defaults to *Profile default*, which is not the same as pinning the value the profile currently holds: switch profile and an untouched control follows it.
@@ -93,7 +94,7 @@ Not in the community plugin store yet. Install manually or with BRAT.
 ```sh
 npm install
 npm run build      # tsc --noEmit && esbuild → main.js
-npm test           # 299 headless tests, no Obsidian required
+npm test           # 429 headless tests, no Obsidian required
 ```
 
 ## Usage
@@ -196,7 +197,7 @@ One rule to leave alone: `.mx-doc-meta` is hidden by collapsing it to zero heigh
 
 **Units.** Profiles ship imperial: US Letter, margins in inches. A margin is any CSS length, so `20mm`, `2cm` and `54pt` are all equally valid — change the page size to A4 and type millimetres if that suits the document better.
 
-**Iterating.** The preview *is* the paginated output, so the loop is: edit the stylesheet in settings, reopen the export modal (or press **Refresh preview**), and look. What you see is what the PDF contains — there is no second rendering pass to disagree with it.
+**Iterating.** The preview *is* the paginated output, so the loop is: edit the stylesheet in settings (it saves as you type), reopen the export modal (or press **Refresh preview**), and look. What you see is what the PDF contains — there is no second rendering pass to disagree with it.
 
 ### Citations
 
@@ -213,7 +214,8 @@ src/core/     Pure decision logic. Zero imports from `obsidian`, node `fs`, or t
 src/adapter/  The ONE module that touches undocumented internals and Electron.
 src/shell/    Obsidian/Electron implementations of the interfaces core declares.
 vendor/       Vendored, patched paged.js, with each diff checked in as a .patch.
-tests/        299 headless tests. Import only from src/core/.
+tests/        429 headless tests. Core tests import only from src/core/; `shell-*` tests load
+              src/shell/ against a mocked `obsidian` module (tests/fakes/obsidian-mock.ts).
 ```
 
 Every capability the pipeline needs — rendering, citations, image bytes, pagination, PDF surgery, disk — arrives as an injected interface, so the whole export sequence runs headlessly against fakes. Filesystem writes go through a `FileWriter`; tests inject `InMemoryFileWriter`, so a test run can never touch a real disk.
