@@ -51,6 +51,24 @@ export default tseslint.config(
 			],
 		},
 	},
+	{
+		// The export draws into a detached print document that never loads the plugin's stylesheet,
+		// so these styles have to be set on the elements.
+		files: ['src/shell/excalidraw-render.ts'],
+		rules: { 'obsidianmd/no-static-styles-assignment': 'off' },
+	},
+	{
+		// Reads MathJax's stylesheet from the main document, and its fonts from app:// URLs, which
+		// requestUrl can't fetch.
+		files: ['src/shell/mathjax.ts'],
+		rules: { 'obsidianmd/prefer-active-doc': 'off', 'no-restricted-globals': 'off' },
+	},
+	{
+		// The bundle targets ES2018, whose Error constructor takes no `cause`; the original message
+		// is put in the text instead.
+		files: ['src/shell/pagedjs-backend.ts'],
+		rules: { 'preserve-caught-error': 'off' },
+	},
 	// Turn off rules that conflict with Prettier — keep this last.
 	prettier,
 );

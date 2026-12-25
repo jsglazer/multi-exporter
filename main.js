@@ -39795,7 +39795,7 @@ async function mathJaxCss(html, readSheet = readStyleSheet) {
 function readStyleSheet() {
   var _a, _b, _c;
   const element = (_a = activeDocument.getElementById(MATHJAX_STYLE_ID)) != null ? _a : (
-    // eslint-disable-next-line obsidianmd/prefer-active-doc -- the fallback IS the main document
+    // The fallback IS the main document (prefer-active-doc is off for this file in eslint.config.mjs).
     document.getElementById(MATHJAX_STYLE_ID)
   );
   if (!(element instanceof HTMLStyleElement)) return "";

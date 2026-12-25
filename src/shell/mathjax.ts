@@ -78,7 +78,7 @@ function readStyleSheet(): string {
 	// MathJax first inserts it, so it is the fallback rather than the other way round.
 	const element =
 		activeDocument.getElementById(MATHJAX_STYLE_ID) ??
-		// eslint-disable-next-line obsidianmd/prefer-active-doc -- the fallback IS the main document
+		// The fallback IS the main document (prefer-active-doc is off for this file in eslint.config.mjs).
 		document.getElementById(MATHJAX_STYLE_ID);
 	if (!(element instanceof HTMLStyleElement)) return '';
 
@@ -129,9 +129,8 @@ async function cacheFont(url: string): Promise<void> {
 		// Plain `fetch`, and the lint rule is suppressed deliberately. These are `app://` URLs
 		// served by Obsidian's *own* protocol handler for files inside the application bundle —
 		// the renderer resolves that scheme, and `requestUrl`, which is an HTTP client, cannot.
-		// This is a read from the running app, not a network request; the rule is guarding
-		// against something else.
-		// eslint-disable-next-line no-restricted-globals
+		// This is a read from the running app, not a network request, so no-restricted-globals is
+		// off for this file in eslint.config.mjs.
 		const response = await fetch(url);
 		if (!response.ok) return;
 		const bytes = new Uint8Array(await response.arrayBuffer());

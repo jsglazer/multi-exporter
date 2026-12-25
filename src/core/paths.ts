@@ -116,8 +116,7 @@ export function comparePathsHierarchyFirst(a: string, b: string): number {
 }
 
 /** Characters that are unsafe in a file name on macOS/Windows, plus control characters. */
-// Control characters really are unsafe in a file name; matching them is the point.
-// eslint-disable-next-line no-control-regex
+// eslint-disable-next-line no-control-regex -- control characters are unsafe in a file name; matching them is the point
 const UNSAFE_FILENAME = /[<>:"/\\|?*\u0000-\u001f]/g;
 
 /** Make `name` safe to use as a single path segment. Never returns an empty string. */

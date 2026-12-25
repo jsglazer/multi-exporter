@@ -313,7 +313,6 @@ interface OpenDialogOptions {
 function dialogBridge(): ElectronDialog {
 	for (const moduleId of ['electron', '@electron/remote']) {
 		try {
-			// eslint-disable-next-line @typescript-eslint/no-require-imports
 			const module = require(moduleId) as ElectronDialogBridge;
 			const dialog = module.remote?.dialog ?? module.dialog;
 			if (dialog !== undefined) return dialog;
@@ -369,7 +368,6 @@ export class ShellUnavailableError extends Error {
 function shellBridge(): ElectronShell {
 	for (const moduleId of ['electron', '@electron/remote']) {
 		try {
-			// eslint-disable-next-line @typescript-eslint/no-require-imports
 			const module = require(moduleId) as ElectronShellBridge;
 			const shell = module.remote?.shell ?? module.shell;
 			if (shell !== undefined) return shell;
